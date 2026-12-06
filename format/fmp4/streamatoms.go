@@ -82,6 +82,9 @@ func (f *TrackFragmenter) Track() (*fmp4io.Track, error) {
 			Conf: &fmp4io.OpusSpecificConfiguration{
 				OutputChannelCount: uint8(cd.ChannelLayout().Count()),
 				PreSkip:            3840, // 80ms
+				// Chrome rejects the init segment when InputSampleRate
+				// differs from the sample entry's rate (0 did).
+				InputSampleRate: uint32(cd.SampleRate()),
 			},
 		}
 	default:
