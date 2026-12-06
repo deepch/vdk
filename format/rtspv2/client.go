@@ -109,20 +109,27 @@ type RTSPClientOptions struct {
 }
 
 func Dial(options RTSPClientOptions) (*RTSPClient, error) {
-	u, err := url.Parse(options.URL)
+	// Same URL handling as DialWithConn: HTML entities, default port
+	// 554 (rtsp) or 322 (rtsps).
+	var probe RTSPClient
+	if err := probe.parseURL(html.UnescapeString(options.URL)); err != nil {
+		return nil, err
+	}
+	conn, err := net.DialTimeout("tcp", probe.pURL.Host, options.DialTimeout)
 	if err != nil {
 		return nil, err
 	}
-	if u.Port() == "" {
-		u.Host = fmt.Sprintf("%s:%s", u.Host, "554")
-	}
-	conn, err := net.DialTimeout("tcp", u.Host, options.DialTimeout)
+	client, err := DialWithConn(options, conn)
 	if err != nil {
+		conn.Close()
 		return nil, err
 	}
-	return DialWithConn(options, conn)
+	return client, nil
 }
 
+// DialWithConn runs the RTSP session over an existing connection, e.g.
+// one made through a proxy. For rtsps the TLS handshake is done on conn.
+// On error the caller closes conn.
 func DialWithConn(options RTSPClientOptions, conn net.Conn) (*RTSPClient, error) {
 	client := &RTSPClient{
 		headers:             make(map[string]string),
@@ -404,7 +411,7 @@ func (client *RTSPClient) SeekTime(startTime string, scale float64, endTime stri
 	headers := map[string]string{
 		"Require": "onvif-replay",
 		"Scale":   scaleStr,
-		"Range": "clock=" + startTime + "-" + endTime}
+		"Range":   "clock=" + startTime + "-" + endTime}
 	// Send the PLAY request with the new scale
 	err := client.request(PLAY, headers, client.control, false, true)
 	if err != nil {

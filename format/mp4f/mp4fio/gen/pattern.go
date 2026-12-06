@@ -1,3 +1,7 @@
+//go:build ignore
+
+// pattern.go is input for gen.go (parsed, not compiled).
+
 package main
 
 func moov_Movie() {
