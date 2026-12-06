@@ -6,8 +6,9 @@ H.265, AAC and Opus parsers, and a GOP-aware fan-out queue. No cgo is
 needed except for the optional ffmpeg bindings.
 
 vdk powers [RTSPtoWebRTC](https://github.com/deepch/RTSPtoWebRTC),
-[RTSPtoWeb](https://github.com/deepch/RTSPtoWeb) and
-[RTSPtoWSMP4f](https://github.com/deepch/RTSPtoWSMP4f).
+[RTSPtoWeb](https://github.com/deepch/RTSPtoWeb),
+[RTSPtoWSMP4f](https://github.com/deepch/RTSPtoWSMP4f) and the other
+[projects built on it](#projects-built-on-vdk).
 
 ```bash
 go get github.com/deepch/vdk@latest
@@ -20,6 +21,7 @@ Go 1.25 or newer.
 - [How it fits together](#how-it-fits-together)
 - [Examples](#examples)
 - [Packages](#packages)
+- [Projects built on vdk](#projects-built-on-vdk)
 - [Architecture in depth](docs/architecture.md)
 
 ## How it fits together
@@ -203,6 +205,26 @@ vdk
 | `format/webrtc` | legacy | first WebRTC muxer |
 | `format/mp4f`, `format/mp4m`, `format/mse`, `format/nvr`, `format/raw`, `format/dvrip` | special-purpose | fMP4 writers used by RTSPtoWeb, MSE over HTTP, NVR storage, raw dumps, DVRIP (Xiongmai) cameras |
 | `cgo/ffmpeg`, `av/transcode` | optional | decoding and audio transcoding; needs ffmpeg headers and cgo |
+
+## Projects built on vdk
+
+Ready-to-run servers by the same author, each a working example of vdk in
+production.
+
+| Project | What it does |
+|---|---|
+| **Into the browser** | |
+| [RTSPtoWeb](https://github.com/deepch/RTSPtoWeb) | RTSP cameras onto a web page: WebRTC, MSE, HLS, LL-HLS, with a web UI and API |
+| [RTSPtoWebRTC](https://github.com/deepch/RTSPtoWebRTC) | RTSP into the browser over WebRTC |
+| [RTSPtoWSMP4f](https://github.com/deepch/RTSPtoWSMP4f) | fMP4 over WebSocket, played with MSE |
+| [DVRIPtoWebRTC](https://github.com/deepch/DVRIPtoWebRTC) | DVRIP (Xiongmai) cameras into the browser over WebRTC |
+| [RTMPtoWebRTC](https://github.com/deepch/RTMPtoWebRTC) | RTMP into the browser over WebRTC |
+| **HLS** | |
+| [RTSPtoHLS](https://github.com/deepch/RTSPtoHLS) | HLS from an RTSP camera |
+| [RTSPtoHLSLL](https://github.com/deepch/RTSPtoHLSLL) | low-latency HLS on MP4 segments |
+| **Images and restreaming** | |
+| [RTSPtoImage](https://github.com/deepch/RTSPtoImage) | a JPEG poster or an MJPEG stream from a camera |
+| [RTSPtoRTMP](https://github.com/deepch/RTSPtoRTMP) | a camera, out to YouTube or Twitch over RTMP |
 
 ## Documentation
 
