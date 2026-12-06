@@ -1,0 +1,26 @@
+name: Go
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: ffmpeg for the decode checks
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      # cgo/ffmpeg needs FFmpeg headers; format/webrtc (pion v2) is legacy
+      # and no longer builds with the current pion modules.
+      - name: Build (without cgo)
+        run: CGO_ENABLED=0 go build $(go list ./... | grep -v -e /cgo/ -e /format/webrtc$)
+      - name: Tests of the maintained packages
+        run: go test -race ./av/relay/... ./av/pubsub/... ./codec/... ./format/rtsp/... ./format/fmp4/... ./format/hls/... ./format/ts/... ./format/webrtcv4/...
