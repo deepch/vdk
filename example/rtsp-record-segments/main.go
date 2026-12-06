@@ -155,7 +155,7 @@ func run(ctx context.Context, url string, cfg config) error {
 			if !cut {
 				continue // wait for a key frame to start a file
 			}
-			name := wall.Add(pkt.Time - wall0).Format(nameLayout) + "." + cfg.format
+			name := wall.Add(pkt.Time-wall0).Format(nameLayout) + "." + cfg.format
 			if seg, err = newSegment(filepath.Join(cfg.dir, name), streams, cfg.format, pkt.Time); err != nil {
 				return err
 			}
