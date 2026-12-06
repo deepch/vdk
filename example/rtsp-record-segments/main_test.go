@@ -33,8 +33,15 @@ func TestRun(t *testing.T) {
 			for _, f := range files[:2] { // the last one may be short
 				codecs, pkts := testmedia.ReadFile(t, f)
 				video, _, keys := testmedia.Count(codecs, pkts)
-				if video != 30 || keys != 3 || !pkts[0].IsKeyFrame && pkts[0].Idx == 0 {
-					t.Errorf("%s: %d frames, %d key frames", f, video, keys)
+				first := -1
+				for i, p := range pkts {
+					if codecs[p.Idx].Type().IsVideo() {
+						first = i
+						break
+					}
+				}
+				if video != 30 || keys != 3 || first < 0 || !pkts[first].IsKeyFrame {
+					t.Errorf("%s: %d frames, %d key frames, first video packet %d", f, video, keys, first)
 				}
 			}
 		})

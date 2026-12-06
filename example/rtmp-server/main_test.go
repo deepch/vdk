@@ -24,29 +24,37 @@ func TestPublishPlay(t *testing.T) {
 	if err := pub.WriteHeader(codecs); err != nil {
 		t.Fatal(err)
 	}
-	// Publish half the clip so the server has a GOP, then start a player.
-	for _, p := range pkts[:len(pkts)/2] {
-		if err := pub.WritePacket(p); err != nil {
-			t.Fatal(err)
-		}
-	}
-	time.Sleep(100 * time.Millisecond)
-
-	play, err := rtmp.Dial(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer play.Close()
+	// Publish in the background, 5 ms per packet, so the stream is still
+	// going when the player joins.
 	go func() {
-		for _, p := range pkts[len(pkts)/2:] {
-			pub.WritePacket(p)
+		for _, p := range pkts {
+			if pub.WritePacket(p) != nil {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
 		pub.Close()
 	}()
-	got, err := play.Streams()
-	if err != nil {
-		t.Fatal(err)
+	time.Sleep(100 * time.Millisecond)
+
+	// The server may not have registered the stream yet: retry.
+	var play *rtmp.Conn
+	var got []av.CodecData
+	for i := 0; ; i++ {
+		if play, err = rtmp.Dial(url); err != nil {
+			t.Fatal(err)
+		}
+		play.NetConn().SetDeadline(time.Now().Add(5 * time.Second))
+		if got, err = play.Streams(); err == nil {
+			break
+		}
+		play.Close()
+		if i == 50 {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
+	defer play.Close()
 	if len(got) != 2 || got[0].Type() != av.H264 || got[1].Type() != av.AAC {
 		t.Fatalf("codecs %v", got)
 	}
