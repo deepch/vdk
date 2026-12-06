@@ -222,6 +222,7 @@ vdk
 ├── format/         containers and protocols
 │   ├── rtsp/       RTSP client (TCP, UDP, RTSPS, MPEG-TS over RTP)
 │   ├── webrtcv4/   WebRTC muxer on pion/webrtc v4
+│   ├── whep/       WHEP server: WebRTC playback over plain HTTP
 │   ├── mp4/ fmp4/  MP4 files; fragmented MP4 for MSE and LL-HLS
 │   ├── hls/        live HLS and LL-HLS server: fMP4 segments, parts, blocking reload
 │   ├── ts/         MPEG-TS mux and demux (push or pull)
@@ -243,6 +244,7 @@ vdk
 | `codec/h264parser`, `h265parser`, `aacparser`, `opusparser` | stable | building `CodecData`, splitting NAL units |
 | `format/rtsp` | **recommended RTSP client** | whole access units, H.264/H.265/AAC/G.711/Opus/MPEG-TS, TCP, UDP, RTSPS |
 | `format/webrtcv4` | **recommended WebRTC muxer** | browsers, pion/webrtc v4, H.264/H.265/Opus/G.711 |
+| `format/whep` | new | WHEP playback as an `http.Handler`: POST an SDP offer, 201 with the answer and a `Location`, DELETE to hang up; H.264, G.711, Opus; Bearer token |
 | `format/mp4` | stable | MP4 files (H.264, AAC) |
 | `format/fmp4` | stable | fragmented MP4 (H.264, H.265, AAC, Opus): MSE players, HLS, LL-HLS parts |
 | `format/hls` | stable | live HLS / LL-HLS from any packet source, as an `http.Handler` |
