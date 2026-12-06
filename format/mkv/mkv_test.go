@@ -646,10 +646,11 @@ func TestReadFFmpeg(t *testing.T) {
 				t.Skipf("ffmpeg cannot write it: %v %s", err, out)
 			}
 			out, err := exec.Command("ffprobe", "-v", "error", "-count_packets",
-				"-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", path).CombinedOutput()
+				"-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", path).Output()
 			if err != nil {
 				t.Fatalf("%v %s", err, out)
 			}
+			// stdout only: some ffprobe builds warn about Opus packets on stderr
 			f, err := os.Open(path)
 			if err != nil {
 				t.Fatal(err)
