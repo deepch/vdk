@@ -7,7 +7,9 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"log"
+	"os"
 	"time"
 
 	"github.com/deepch/vdk/av"
@@ -17,33 +19,44 @@ import (
 func main() {
 	n := flag.Int("n", 250, "packets to read")
 	udp := flag.Bool("udp", false, "ask for RTP over UDP")
+	timeout := flag.Duration("timeout", 10*time.Second, "RTSP read timeout")
+	flag.Usage = func() {
+		fmt.Fprintln(flag.CommandLine.Output(), "usage: rtsp-info [-n packets] [-udp] rtsp://...")
+		flag.PrintDefaults()
+	}
 	flag.Parse()
 	if flag.NArg() != 1 {
-		log.Fatal("usage: rtsp-info [-n packets] [-udp] rtsp://...")
+		flag.Usage()
+		os.Exit(2)
 	}
-
-	c, err := rtsp.DialTimeout(flag.Arg(0), 5*time.Second)
-	if err != nil {
+	if err := run(os.Stdout, flag.Arg(0), *n, *udp, *timeout); err != nil {
 		log.Fatal(err)
+	}
+}
+
+func run(w io.Writer, url string, n int, udp bool, timeout time.Duration) error {
+	start := time.Now()
+	c, err := rtsp.DialTimeout(url, 5*time.Second)
+	if err != nil {
+		return err
 	}
 	defer c.Close()
-	c.RtspTimeout = 10 * time.Second
-	c.TransportUDP = *udp
+	c.RtspTimeout = timeout
+	c.TransportUDP = udp
 
-	start := time.Now()
 	streams, err := c.Streams() // DESCRIBE, SETUP, PLAY, wait for SPS/PPS
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
-	fmt.Printf("ready in %v\n", time.Since(start).Round(100*time.Microsecond))
+	fmt.Fprintf(w, "ready in %v\n", time.Since(start).Round(100*time.Microsecond))
 	for i, s := range streams {
 		switch s := s.(type) {
 		case av.VideoCodecData:
-			fmt.Printf("track %d: %v %dx%d\n", i, s.Type(), s.Width(), s.Height())
+			fmt.Fprintf(w, "track %d: %v %dx%d\n", i, s.Type(), s.Width(), s.Height())
 		case av.AudioCodecData:
-			fmt.Printf("track %d: %v %d Hz, %d ch\n", i, s.Type(), s.SampleRate(), s.ChannelLayout().Count())
+			fmt.Fprintf(w, "track %d: %v %d Hz, %d ch\n", i, s.Type(), s.SampleRate(), s.ChannelLayout().Count())
 		default:
-			fmt.Printf("track %d: %v\n", i, s.Type())
+			fmt.Fprintf(w, "track %d: %v\n", i, s.Type())
 		}
 	}
 
@@ -52,10 +65,10 @@ func main() {
 		first, last          time.Duration
 	}
 	stats := make([]stat, len(streams))
-	for i := 0; i < *n; i++ {
+	for i := 0; i < n; i++ {
 		pkt, err := c.ReadPacket()
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
 		s := &stats[pkt.Idx]
 		if s.packets == 0 {
@@ -78,6 +91,7 @@ func main() {
 		if s.keys > 0 {
 			line += fmt.Sprintf(", %d key frames (GOP ~%d)", s.keys, s.packets/s.keys)
 		}
-		fmt.Println(line)
+		fmt.Fprintln(w, line)
 	}
+	return nil
 }
