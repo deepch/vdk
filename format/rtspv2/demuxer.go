@@ -17,6 +17,9 @@ const (
 
 func (client *RTSPClient) RTPDemuxer(payloadRAW *[]byte) ([]*av.Packet, bool) {
 	content := *payloadRAW
+	if len(content) < 4+RTPHeaderSize {
+		return nil, false
+	}
 	firstByte := content[4]
 	padding := (firstByte>>5)&1 == 1
 	extension := (firstByte>>4)&1 == 1
@@ -52,7 +55,7 @@ func (client *RTSPClient) RTPDemuxer(payloadRAW *[]byte) ([]*av.Packet, bool) {
 		}
 	}
 	client.offset += 4
-	if len(content) < client.end {
+	if len(content) < client.end || client.offset >= client.end {
 		return nil, false
 	}
 
@@ -86,17 +89,15 @@ func (client *RTSPClient) handleVideo(content []byte) ([]*av.Packet, bool) {
 		client.BufferRtpPacket.Truncate(0)
 		client.BufferRtpPacket.Reset()
 	}
-	nalRaw, _ := h264parser.SplitNALUs(content[client.offset:client.end])
-	if len(nalRaw) == 0 || len(nalRaw[0]) == 0 {
-		return nil, false
-	}
+	// An RTP payload is one NAL unit, an aggregation or a fragment
+	// (RFC 6184, RFC 7798); it is not Annex B or AVCC, so it must not go
+	// through SplitNALUs (#116).
+	nal := content[client.offset:client.end]
 	var retmap []*av.Packet
-	for _, nal := range nalRaw {
-		if client.videoCodec == av.H265 {
-			retmap = client.handleH265Payload(nal, retmap)
-		} else if client.videoCodec == av.H264 {
-			retmap = client.handleH264Payload(content, nal, retmap)
-		}
+	if client.videoCodec == av.H265 {
+		retmap = client.handleH265Payload(nal, retmap)
+	} else if client.videoCodec == av.H264 {
+		retmap = client.handleH264Payload(content, nal, retmap)
 	}
 	if len(retmap) > 0 {
 		client.PreVideoTS = client.timestamp
@@ -107,6 +108,9 @@ func (client *RTSPClient) handleVideo(content []byte) ([]*av.Packet, bool) {
 }
 
 func (client *RTSPClient) handleH264Payload(content, nal []byte, retmap []*av.Packet) []*av.Packet {
+	if len(nal) == 0 {
+		return retmap
+	}
 	naluType := nal[0] & 0x1f
 	switch {
 	case naluType >= 1 && naluType <= 5:
@@ -119,8 +123,8 @@ func (client *RTSPClient) handleH264Payload(content, nal []byte, retmap []*av.Pa
 		packet := nal[1:]
 		for len(packet) >= 2 {
 			size := int(packet[0])<<8 | int(packet[1])
-			if size+2 > len(packet) {
-				break
+			if size == 0 || size+2 > len(packet) {
+				break // malformed aggregation (#114)
 			}
 			naluTypefs := packet[2] & 0x1f
 			switch {
@@ -134,6 +138,9 @@ func (client *RTSPClient) handleH264Payload(content, nal []byte, retmap []*av.Pa
 			packet = packet[size+2:]
 		}
 	case naluType == 28:
+		if len(nal) < 3 {
+			break
+		}
 		fuIndicator := content[client.offset]
 		fuHeader := content[client.offset+1]
 		isStart := fuHeader&0x80 != 0
@@ -175,37 +182,62 @@ func (client *RTSPClient) handleH264Payload(content, nal []byte, retmap []*av.Pa
 	return retmap
 }
 
+// isH265Key reports IRAP pictures (BLA, IDR, CRA): a decoder can start
+// at any of them (#97).
+func isH265Key(naluType byte) bool {
+	return naluType >= 16 && naluType <= 21
+}
+
 func (client *RTSPClient) handleH265Payload(nal []byte, retmap []*av.Packet) []*av.Packet {
+	if len(nal) < 2 {
+		return retmap
+	}
 	naluType := (nal[0] >> 1) & 0x3f
-	switch naluType {
-	case h265parser.NAL_UNIT_CODED_SLICE_TRAIL_R:
-		retmap = client.appendVideoPacket(retmap, nal, false)
-	case h265parser.NAL_UNIT_VPS:
+	switch {
+	case naluType <= 31: // VCL: every slice type, not only TRAIL_R
+		retmap = client.appendVideoPacket(retmap, nal, isH265Key(naluType))
+	case naluType == h265parser.NAL_UNIT_VPS:
 		client.CodecUpdateVPS(nal)
-	case h265parser.NAL_UNIT_SPS:
+	case naluType == h265parser.NAL_UNIT_SPS:
 		client.CodecUpdateSPS(nal)
-	case h265parser.NAL_UNIT_PPS:
+	case naluType == h265parser.NAL_UNIT_PPS:
 		client.CodecUpdatePPS(nal)
-	case h265parser.NAL_UNIT_UNSPECIFIED_49:
+	case naluType == 48: // aggregation packet (#115)
+		packet := nal[2:]
+		for len(packet) >= 2 {
+			size := int(packet[0])<<8 | int(packet[1])
+			if size < 2 || size+2 > len(packet) {
+				break
+			}
+			if unit := packet[2 : size+2]; (unit[0]>>1)&0x3f < 48 {
+				retmap = client.handleH265Payload(unit, retmap)
+			}
+			packet = packet[size+2:]
+		}
+	case naluType == h265parser.NAL_UNIT_UNSPECIFIED_49: // fragmentation unit
+		if len(nal) < 4 {
+			break
+		}
 		se := nal[2] >> 6
-		naluType := nal[2] & 0x3f
+		fuType := nal[2] & 0x3f
 		switch se {
 		case 2:
+			client.fuStarted = true
 			client.BufferRtpPacket.Truncate(0)
 			client.BufferRtpPacket.Reset()
-			client.BufferRtpPacket.Write([]byte{(nal[0] & 0x81) | (naluType << 1), nal[1]})
-			r := make([]byte, 2)
-			r[1] = nal[1]
-			r[0] = (nal[0] & 0x81) | (naluType << 1)
+			client.BufferRtpPacket.Write([]byte{(nal[0] & 0x81) | (fuType << 1), nal[1]})
 			client.BufferRtpPacket.Write(nal[3:])
 		case 1:
-			client.BufferRtpPacket.Write(nal[3:])
-			retmap = client.appendVideoPacket(retmap, client.BufferRtpPacket.Bytes(), naluType == h265parser.NAL_UNIT_CODED_SLICE_IDR_W_RADL)
+			if client.fuStarted {
+				client.fuStarted = false
+				client.BufferRtpPacket.Write(nal[3:])
+				retmap = client.handleH265Payload(client.BufferRtpPacket.Bytes(), retmap)
+			}
 		default:
-			client.BufferRtpPacket.Write(nal[3:])
+			if client.fuStarted {
+				client.BufferRtpPacket.Write(nal[3:])
+			}
 		}
-	default:
-		//client.Println("Unsupported Nal", naluType)
 	}
 	return retmap
 }
