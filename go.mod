@@ -1,9 +1,9 @@
 module github.com/deepch/vdk
 
-go 1.25.0
+go 1.26
 
 require (
-	github.com/gobwas/ws v1.3.1
+	github.com/gobwas/ws v1.5.0
 	github.com/google/uuid v1.6.0
 	github.com/pion/interceptor v0.1.53
 	github.com/pion/rtcp v1.2.20
