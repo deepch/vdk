@@ -100,6 +100,9 @@ func TestPublishToFFmpeg(t *testing.T) {
 					video++
 				}
 			}
+			if conn.TxBytes() < 10000 || conn.RxBytes() == 0 {
+				t.Errorf("TxBytes %d, RxBytes %d", conn.TxBytes(), conn.RxBytes())
+			}
 			conn.WriteTrailer()
 			conn.Close()
 			done := make(chan error, 1)

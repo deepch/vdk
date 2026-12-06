@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/deepch/vdk/av"
@@ -188,19 +189,19 @@ type Conn struct {
 
 type txrxcount struct {
 	io.ReadWriter
-	txbytes uint64
-	rxbytes uint64
+	txbytes atomic.Uint64
+	rxbytes atomic.Uint64
 }
 
 func (self *txrxcount) Read(p []byte) (int, error) {
 	n, err := self.ReadWriter.Read(p)
-	self.rxbytes += uint64(n)
+	self.rxbytes.Add(uint64(n))
 	return n, err
 }
 
 func (self *txrxcount) Write(p []byte) (int, error) {
 	n, err := self.ReadWriter.Write(p)
-	self.txbytes += uint64(n)
+	self.txbytes.Add(uint64(n))
 	return n, err
 }
 
@@ -211,9 +212,10 @@ func NewConn(netconn net.Conn) *Conn {
 	conn.readcsmap = make(map[uint32]*chunkStream)
 	conn.readMaxChunkSize = 128
 	conn.writeMaxChunkSize = 128
-	conn.bufr = bufio.NewReaderSize(netconn, pio.RecommendBufioSize)
-	conn.bufw = bufio.NewWriterSize(netconn, pio.RecommendBufioSize)
+	// all traffic goes through the counter, for TxBytes and RxBytes
 	conn.txrxcount = &txrxcount{ReadWriter: netconn}
+	conn.bufr = bufio.NewReaderSize(conn.txrxcount, pio.RecommendBufioSize)
+	conn.bufw = bufio.NewWriterSize(conn.txrxcount, pio.RecommendBufioSize)
 	conn.writebuf = make([]byte, 4096)
 	conn.readbuf = make([]byte, 4096)
 	conn.chunkHeaderBuf = make([]byte, 265)
@@ -262,12 +264,16 @@ func (self *Conn) NetConn() net.Conn {
 	return self.netconn
 }
 
+// TxBytes returns the bytes sent so far. It is safe to call from any
+// goroutine.
 func (self *Conn) TxBytes() uint64 {
-	return self.txrxcount.txbytes
+	return self.txrxcount.txbytes.Load()
 }
 
+// RxBytes returns the bytes received so far. It is safe to call from any
+// goroutine.
 func (self *Conn) RxBytes() uint64 {
-	return self.txrxcount.rxbytes
+	return self.txrxcount.rxbytes.Load()
 }
 
 func (self *Conn) Close() (err error) {
