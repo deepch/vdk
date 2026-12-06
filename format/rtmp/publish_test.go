@@ -91,13 +91,24 @@ func TestPublishToFFmpeg(t *testing.T) {
 			if err := conn.WriteHeader(codecs); err != nil {
 				t.Fatal(err)
 			}
-			video := 0
+			// at least 2 s, in real time, so that ffmpeg finishes probing
+			// before the connection ends
+			var clipLen time.Duration
 			for _, p := range pkts {
-				if err := conn.WritePacket(p); err != nil {
-					t.Fatal(err)
-				}
-				if p.Idx == 0 {
-					video++
+				clipLen = max(clipLen, p.Time+40*time.Millisecond)
+			}
+			video := 0
+			start := time.Now()
+			for offset := time.Duration(0); offset < 2*time.Second; offset += clipLen {
+				for _, p := range pkts {
+					p.Time += offset
+					time.Sleep(time.Until(start.Add(p.Time)))
+					if err := conn.WritePacket(p); err != nil {
+						t.Fatal(err)
+					}
+					if p.Idx == 0 {
+						video++
+					}
 				}
 			}
 			if conn.TxBytes() < 10000 || conn.RxBytes() == 0 {

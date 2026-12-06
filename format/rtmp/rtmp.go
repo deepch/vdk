@@ -862,7 +862,8 @@ func (self *Conn) WritePacket(pkt av.Packet) (err error) {
 	if err = self.writeAVTag(tag, int32(timestamp)); err != nil {
 		return
 	}
-	return
+	// Live: send every packet now instead of when 64 KB have collected.
+	return self.flushWrite()
 }
 
 func (self *Conn) WriteTrailer() (err error) {
