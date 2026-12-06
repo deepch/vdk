@@ -1,502 +1,445 @@
 package dvrip
 
 import (
-	"bytes"
-	"encoding/binary"
-	"encoding/json"
+	"bufio"
+	"context"
+	"errors"
 	"fmt"
 	"html"
 	"net"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/deepch/vdk/av"
-	"github.com/deepch/vdk/codec"
-	"github.com/deepch/vdk/codec/h264parser"
 )
 
 const (
-	SignalStreamStop = iota
-	SignalCodecUpdate
+	DefaultDialTimeout = 5 * time.Second
+	DefaultTimeout     = 10 * time.Second
+
+	defaultUser          = "admin"
+	defaultPassword      = "admin"
+	defaultStream        = "Main"
+	defaultAliveInterval = 20 * time.Second
+
+	// probeDuration is how much video Streams reads looking for audio.
+	probeDuration = time.Second
+	// maxProbeFrames bounds the frames Streams reads looking for video.
+	maxProbeFrames = 1000
+	// maxSkippedMessages bounds the messages skipped waiting for a
+	// response.
+	maxSkippedMessages = 100
 )
 
+var (
+	ErrNoVideo     = errors.New("dvrip: no supported video stream")
+	errInterrupted = errors.New("dvrip: interrupted")
+)
+
+// Options configure a Client. The zero value is ready to use.
+type Options struct {
+	// DialTimeout bounds the TCP connect. Default DefaultDialTimeout.
+	DialTimeout time.Duration
+	// Timeout bounds every read and write. Default DefaultTimeout.
+	Timeout time.Duration
+	// DisableAudio drops audio frames; Streams returns video only.
+	DisableAudio bool
+	// SyncTime sets the device clock to the local time after login.
+	SyncTime bool
+}
+
+// Client is a DVR-IP live stream. It implements av.DemuxCloser. Streams
+// and ReadPacket must not be called concurrently; Close may be called
+// from any goroutine.
+//
+// The URL is dvrip://user:password@host[:port]/stream[?channel=N]. The
+// port defaults to 34567, the stream ("Main" or "Extra1") to Main, the
+// channel to 0. Without a password in the URL the user and password
+// default to admin/admin; "user:@host" logs in with an empty password.
 type Client struct {
-	conn                net.Conn
-	login               string
-	password            string
-	host                string
-	stream              string
-	sequenceNumber      int32
-	session             int32
-	aliveInterval       time.Duration
-	CodecData           []av.CodecData
-	OutgoingPacketQueue chan *av.Packet
-	Signals             chan int
-	options             ClientOptions
-	sps                 []byte
-	pps                 []byte
+	conn net.Conn
+	br   *bufio.Reader
+	opts Options
+
+	user, password string
+	stream         string
+	channel        int
+
+	session       uint32
+	seq           uint32
+	aliveInterval time.Duration
+	lastAlive     time.Time
+	buf           []byte // message body buffer
+	media         []byte // unread monitor data
+
+	frames  *frameReader
+	demux   demuxer
+	probed  bool
+	pending []av.Packet
+
+	interrupted atomic.Bool // set when a context bound to the client is done
+
+	closeOnce sync.Once
+	closeErr  error
 }
 
-type ClientOptions struct {
-	Debug            bool
-	URL              string
-	DialTimeout      time.Duration
-	ReadWriteTimeout time.Duration
-	DisableAudio     bool
+// Dial connects with default options.
+func Dial(uri string) (*Client, error) {
+	return DialContext(context.Background(), uri, Options{})
 }
 
-//Dial func
-func Dial(options ClientOptions) (*Client, error) {
-	client := &Client{
-		Signals:             make(chan int, 100),
-		OutgoingPacketQueue: make(chan *av.Packet, 3000),
-		options:             options,
-	}
-	err := client.parseURL(html.UnescapeString(client.options.URL))
-	if err != nil {
-		return nil, err
-	}
-	client.conn, err = net.DialTimeout("tcp", client.host, time.Second*2)
-	if err != nil {
-		return nil, err
-	}
-	err = client.conn.SetDeadline(time.Now().Add(5 * time.Second))
-	if err != nil {
-		return nil, err
-	}
-	err = client.Login()
-	if err != nil {
-		return nil, err
-	}
-	err = client.SetTime()
-	if err != nil {
-		return nil, err
-	}
-	go client.Monitor()
-	return client, nil
+// DialTimeout connects with the given dial timeout.
+func DialTimeout(uri string, timeout time.Duration) (*Client, error) {
+	return DialContext(context.Background(), uri, Options{DialTimeout: timeout})
 }
 
-//Close func
-func (client *Client) Close() error {
-	err := client.conn.Close()
-	return err
+// DialContext connects, logs in and starts the stream. ctx bounds the
+// connect and handshake only.
+func DialContext(ctx context.Context, uri string, opts Options) (*Client, error) {
+	u, err := parseURL(uri)
+	if err != nil {
+		return nil, err
+	}
+	timeout := opts.DialTimeout
+	if timeout <= 0 {
+		timeout = DefaultDialTimeout
+	}
+	conn, err := (&net.Dialer{Timeout: timeout}).DialContext(ctx, "tcp", u.Host)
+	if err != nil {
+		return nil, err
+	}
+	c, err := NewClient(ctx, conn, uri, opts)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return c, nil
 }
 
-//SetKeepAlive func
-func (client *Client) SetKeepAlive() error {
-	body, err := json.Marshal(map[string]string{
-		"Name":      "KeepAlive",
-		"SessionID": fmt.Sprintf("0x%08X", client.session),
-	})
+// NewClient runs the session over an existing connection, e.g. one made
+// through a proxy. On error the caller closes conn.
+func NewClient(ctx context.Context, conn net.Conn, uri string, opts Options) (*Client, error) {
+	u, err := parseURL(uri)
 	if err != nil {
+		return nil, err
+	}
+	if opts.Timeout <= 0 {
+		opts.Timeout = DefaultTimeout
+	}
+	c := &Client{
+		conn: conn,
+		br:   bufio.NewReader(conn),
+		opts: opts,
+	}
+	c.demux.disableAudio = opts.DisableAudio
+	if err = c.setURL(u); err != nil {
+		return nil, err
+	}
+	c.frames = newFrameReader(mediaReader{c})
+
+	// Abort a blocked handshake when ctx is done.
+	stop := c.interruptOn(ctx)
+	err = c.handshake()
+	if !stop() {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *Client) handshake() error {
+	if err := c.login(); err != nil {
 		return err
 	}
-	err = client.send(codeKeepAlive, body)
+	if c.opts.SyncTime {
+		if err := c.syncTime(); err != nil {
+			return err
+		}
+	}
+	return c.startMonitor()
+}
+
+func parseURL(uri string) (*url.URL, error) {
+	u, err := url.Parse(html.UnescapeString(uri))
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if u.Host == "" {
+		return nil, fmt.Errorf("dvrip: no host in %q", u.Redacted())
+	}
+	if u.Port() == "" {
+		u.Host = net.JoinHostPort(u.Hostname(), DefaultPort)
+	}
+	return u, nil
+}
+
+func (c *Client) setURL(u *url.URL) error {
+	c.user, c.password = defaultUser, defaultPassword
+	if u.User != nil {
+		if name := u.User.Username(); name != "" {
+			c.user = name
+		}
+		if pass, ok := u.User.Password(); ok {
+			c.password = pass
+		}
+	}
+	c.stream = strings.Trim(u.Path, "/")
+	if c.stream == "" {
+		c.stream = defaultStream
+	}
+	if s := u.Query().Get("channel"); s != "" {
+		ch, err := strconv.Atoi(s)
+		if err != nil || ch < 0 {
+			return fmt.Errorf("dvrip: bad channel %q", s)
+		}
+		c.channel = ch
 	}
 	return nil
 }
 
-//Monitor func
-func (client *Client) Monitor() {
-	defer func() {
-		client.Signals <- SignalStreamStop
-	}()
-	_, _, err := client.Command(codeOPMonitor, map[string]interface{}{
-		"Action": "Claim",
-		"Parameter": map[string]interface{}{
-			"Channel":    0,
-			"CombinMode": "NONE",
-			"StreamType": client.stream,
-			"TransMode":  "TCP",
-		},
+// interruptOn fails blocked and later reads and writes once ctx is done.
+// The flag is checked after each deadline is set, so a deadline set
+// concurrently cannot undo the interrupt. An interrupted client may have
+// stopped mid-message and must be closed. stop reports false if ctx was
+// already done.
+func (c *Client) interruptOn(ctx context.Context) (stop func() bool) {
+	return context.AfterFunc(ctx, func() {
+		c.interrupted.Store(true)
+		c.conn.SetDeadline(time.Unix(1, 0))
 	})
+}
+
+// Close closes the connection. It is safe to call more than once.
+func (c *Client) Close() error {
+	c.closeOnce.Do(func() { c.closeErr = c.conn.Close() })
+	return c.closeErr
+}
+
+// Streams returns the codec data, reading the start of the stream on
+// the first call. Packets read meanwhile are returned by ReadPacket.
+func (c *Client) Streams() ([]av.CodecData, error) {
+	if err := c.probe(); err != nil {
+		return nil, err
+	}
+	return c.demux.streams(), nil
+}
+
+// probe reads until there is video codec data and, unless audio is
+// disabled, until audio is found or probeDuration of video was read.
+func (c *Client) probe() error {
+	if c.probed {
+		return nil
+	}
+	var start time.Duration
+	for n := 0; ; n++ {
+		if d := &c.demux; d.started {
+			if d.audio != nil || c.opts.DisableAudio || d.videoTime-start >= probeDuration {
+				break
+			}
+		} else if n >= maxProbeFrames {
+			return ErrNoVideo
+		}
+		f, err := c.frames.next()
+		if err != nil {
+			return err
+		}
+		pkt, ok := c.demux.handle(&f)
+		if !ok {
+			continue
+		}
+		if len(c.pending) == 0 {
+			start = pkt.Time
+		}
+		c.pending = append(c.pending, pkt)
+	}
+	c.demux.endProbe()
+	c.probed = true
+	return nil
+}
+
+// ReadPacket returns the next packet.
+func (c *Client) ReadPacket() (av.Packet, error) {
+	if err := c.probe(); err != nil {
+		return av.Packet{}, err
+	}
+	if len(c.pending) > 0 {
+		pkt := c.pending[0]
+		c.pending = c.pending[1:]
+		return pkt, nil
+	}
+	for {
+		f, err := c.frames.next()
+		if err != nil {
+			return av.Packet{}, err
+		}
+		pkt, ok := c.demux.handle(&f)
+		if !ok {
+			continue
+		}
+		if c.demux.changed {
+			c.demux.changed = false
+			c.pending = append(c.pending, pkt)
+			return av.Packet{}, ErrCodecDataChange
+		}
+		return pkt, nil
+	}
+}
+
+// mediaReader is the byte stream of monitor data messages.
+type mediaReader struct{ c *Client }
+
+func (m mediaReader) Read(p []byte) (int, error) {
+	c := m.c
+	for len(c.media) == 0 {
+		if err := c.keepAlive(); err != nil {
+			return 0, err
+		}
+		msg, err := c.recv()
+		if err != nil {
+			return 0, err
+		}
+		if msg.MsgID == msgMonitorData {
+			c.media = msg.Body
+		}
+	}
+	n := copy(p, c.media)
+	c.media = c.media[n:]
+	return n, nil
+}
+
+func (c *Client) recv() (message, error) {
+	if err := c.conn.SetReadDeadline(time.Now().Add(c.opts.Timeout)); err != nil {
+		return message{}, err
+	}
+	if c.interrupted.Load() {
+		return message{}, errInterrupted
+	}
+	m, err := readMessage(c.br, c.buf)
+	if cap(m.Body) > cap(c.buf) {
+		c.buf = m.Body[:0]
+	}
+	return m, err
+}
+
+func (c *Client) send(msgID uint16, v interface{}) error {
+	b, err := marshalRequest(c.session, c.seq, msgID, v)
 	if err != nil {
+		return err
+	}
+	if err = c.conn.SetWriteDeadline(time.Now().Add(c.opts.Timeout)); err != nil {
+		return err
+	}
+	if c.interrupted.Load() {
+		return errInterrupted
+	}
+	if _, err = c.conn.Write(b); err != nil {
+		return err
+	}
+	c.seq++
+	return nil
+}
+
+type response struct {
+	Ret           int    `json:"Ret"`
+	SessionID     string `json:"SessionID"`
+	AliveInterval int    `json:"AliveInterval"`
+}
+
+// call sends a request and decodes its response, skipping unrelated
+// messages.
+func (c *Client) call(msgID uint16, req interface{}) (resp response, err error) {
+	if err = c.send(msgID, req); err != nil {
 		return
 	}
-	payload, err := json.Marshal(map[string]interface{}{
+	for i := 0; i < maxSkippedMessages; i++ {
+		var m message
+		if m, err = c.recv(); err != nil {
+			return
+		}
+		if m.MsgID != msgID+1 {
+			continue
+		}
+		if err = unmarshalResponse(m.Body, &resp); err != nil {
+			return
+		}
+		err = checkRet(resp.Ret)
+		return
+	}
+	return resp, fmt.Errorf("dvrip: no response to message %d", msgID)
+}
+
+func (c *Client) login() error {
+	resp, err := c.call(msgLogin, map[string]string{
+		"EncryptType": "MD5",
+		"LoginType":   "DVRIP-WEB",
+		"PassWord":    sofiaHash(c.password),
+		"UserName":    c.user,
+	})
+	if err != nil {
+		return err
+	}
+	session, err := strconv.ParseUint(resp.SessionID, 0, 32)
+	if err != nil {
+		return fmt.Errorf("dvrip: bad session ID %q", resp.SessionID)
+	}
+	c.session = uint32(session)
+	c.aliveInterval = time.Duration(resp.AliveInterval) * time.Second
+	if c.aliveInterval <= 0 {
+		c.aliveInterval = defaultAliveInterval
+	}
+	c.lastAlive = time.Now()
+	return nil
+}
+
+func (c *Client) syncTime() error {
+	_, err := c.call(msgTimeSetting, map[string]interface{}{
+		"Name":          "OPTimeSetting",
+		"SessionID":     sessionString(c.session),
+		"OPTimeSetting": time.Now().Format("2006-01-02 15:04:05"),
+	})
+	return err
+}
+
+func (c *Client) monitorRequest(action string) map[string]interface{} {
+	return map[string]interface{}{
 		"Name":      "OPMonitor",
-		"SessionID": fmt.Sprintf("0x%08X", client.session),
+		"SessionID": sessionString(c.session),
 		"OPMonitor": map[string]interface{}{
-			"Action": "Start",
+			"Action": action,
 			"Parameter": map[string]interface{}{
-				"Channel":    0,
+				"Channel":    c.channel,
 				"CombinMode": "NONE",
-				"StreamType": client.stream,
+				"StreamType": c.stream,
 				"TransMode":  "TCP",
 			},
 		},
+	}
+}
+
+// startMonitor claims the stream and starts it. Media follows as
+// monitor data messages; the start response, if any, is skipped.
+func (c *Client) startMonitor() error {
+	if _, err := c.call(msgMonitorClaim, c.monitorRequest("Claim")); err != nil {
+		return err
+	}
+	return c.send(msgMonitorStart, c.monitorRequest("Start"))
+}
+
+// keepAlive sends a keepalive when due. Its response is skipped with
+// the other non-media messages.
+func (c *Client) keepAlive() error {
+	if time.Since(c.lastAlive) < c.aliveInterval {
+		return nil
+	}
+	c.lastAlive = time.Now()
+	return c.send(msgKeepAlive, map[string]string{
+		"Name":      "KeepAlive",
+		"SessionID": sessionString(c.session),
 	})
-	err = client.send(1410, payload)
-	if err != nil {
-		return
-	}
-	var length uint32 = 0
-	var dataType uint32
-	timer := time.Now()
-	var fps int
-	for {
-		if time.Now().Sub(timer).Milliseconds() > client.aliveInterval.Milliseconds() {
-			err = client.SetKeepAlive()
-			if err != nil {
-				return
-			}
-			timer = time.Now()
-		}
-		_, body, err := client.recv(false)
-		if err != nil {
-			return
-		}
-		buf := bytes.NewReader(body)
-		err = binary.Read(buf, binary.BigEndian, &dataType)
-		if err != nil {
-			return
-		}
-		switch dataType {
-		case 0x1FC, 0x1FE:
-			frame := struct {
-				Media    byte
-				FPS      byte
-				Width    byte
-				Height   byte
-				DateTime uint32
-				Length   uint32
-			}{}
-			err = binary.Read(buf, binary.LittleEndian, &frame)
-			fps = int(frame.FPS)
-			if err != nil {
-				return
-			}
-			var packet bytes.Buffer
-			if frame.Length > uint32(buf.Len()) {
-				need := frame.Length - uint32(buf.Len())
-				_, err = buf.WriteTo(&packet)
-				if err != nil {
-					return
-				}
-				_, err := client.recvSize(&packet, need)
-				if err != nil {
-					return
-				}
-			} else {
-				_, err = buf.WriteTo(&packet)
-				if err != nil {
-					return
-				}
-			}
-			if parseMediaType(dataType, frame.Media) == av.H264.String() {
-				packets, _ := h264parser.SplitNALUs(packet.Bytes())
-				for _, i2 := range packets {
-					naluType := i2[0] & 0x1f
-					switch {
-					case naluType >= 1 && naluType <= 5:
-						client.OutgoingPacketQueue <- &av.Packet{Duration: time.Duration(1000/fps) * time.Millisecond, Idx: 0, IsKeyFrame: naluType == 5, Data: append(binSize(len(i2)), i2...)}
-					case naluType == 7:
-						client.CodecUpdateSPS(i2)
-					case naluType == 8:
-						client.CodecUpdatePPS(i2)
-					}
-				}
-			}
-		case 0x1FD:
-			err = binary.Read(buf, binary.LittleEndian, &length)
-			if err != nil {
-				return
-			}
-			var packet bytes.Buffer
-			if length > uint32(buf.Len()) {
-				need := length - uint32(buf.Len())
-				_, err = buf.WriteTo(&packet)
-				if err != nil {
-					return
-				}
-				_, err := client.recvSize(&packet, need)
-				if err != nil {
-					return
-				}
-			} else {
-				_, err = buf.WriteTo(&packet)
-				if err != nil {
-					return
-				}
-			}
-			packets, _ := h264parser.SplitNALUs(packet.Bytes())
-			for _, i2 := range packets {
-				naluType := i2[0] & 0x1f
-				switch {
-				case naluType >= 1 && naluType <= 5:
-					if fps != 0 {
-						client.OutgoingPacketQueue <- &av.Packet{Duration: time.Duration(1000/fps) * time.Millisecond, Idx: 0, IsKeyFrame: naluType == 5, Data: append(binSize(len(i2)), i2...)}
-					}
-				case naluType == 7:
-					client.CodecUpdateSPS(i2)
-				case naluType == 8:
-					client.CodecUpdatePPS(i2)
-				}
-			}
-		case 0x1FA, 0x1F9:
-			if client.options.DisableAudio {
-				continue
-			}
-			frame := struct {
-				Media      byte
-				SampleRate byte
-				Length     uint16
-			}{}
-			err = binary.Read(buf, binary.LittleEndian, &frame)
-			if err != nil {
-				return
-			}
-			var packet bytes.Buffer
-			if uint32(frame.Length) > uint32(buf.Len()) {
-				need := uint32(frame.Length) - uint32(buf.Len())
-				_, err = buf.WriteTo(&packet)
-				if err != nil {
-					return
-				}
-				_, err := client.recvSize(&packet, need)
-				if err != nil {
-					return
-				}
-			} else {
-				_, err = buf.WriteTo(&packet)
-				if err != nil {
-					return
-				}
-			}
-			if parseMediaType(dataType, frame.Media) == av.PCM_ALAW.String() {
-				if client.CodecData != nil {
-					if len(client.CodecData) == 1 {
-						client.CodecUpdatePCMAlaw()
-					}
-					client.OutgoingPacketQueue <- &av.Packet{Duration: time.Duration(8000/packet.Len()) * time.Millisecond, Idx: 1, Data: packet.Bytes()}
-				}
-			}
-		case 0xFFD8FFE0:
-		default:
-			continue
-		}
-	}
-}
-
-func (client *Client) SetTime() error {
-	_, _, err := client.Command(codeOPTimeSetting, time.Now().Format("2006-01-02 15:04:05"))
-	return err
-}
-func (client *Client) Login() error {
-	body, err := json.Marshal(map[string]string{
-		"EncryptType": "MD5",
-		"LoginType":   "DVRIP-WEB",
-		"PassWord":    sofiaHash(client.password),
-		"UserName":    client.login,
-	})
-	if err != nil {
-		return err
-	}
-	err = client.send(codeLogin, body)
-	if err != nil {
-		return err
-	}
-	_, resp, err := client.recv(true)
-	if err != nil {
-		return err
-	}
-	res := LoginResp{}
-	err = json.Unmarshal(resp, &res)
-	if err != nil {
-		return err
-	}
-	if (statusCode(res.Ret) != statusOK) && (statusCode(res.Ret) != statusUpgradeSuccessful) {
-		return fmt.Errorf("unexpected status code: %v - %v", res.Ret, statusCodes[statusCode(res.Ret)])
-	}
-	client.aliveInterval = time.Duration(res.AliveInterval) * time.Second
-	session, err := strconv.ParseUint(res.SessionID, 0, 32)
-	if err != nil {
-		return err
-	}
-	client.session = int32(session)
-	return nil
-}
-
-//Command func
-func (client *Client) Command(command requestCode, data interface{}) (*Payload, []byte, error) {
-	params, err := json.Marshal(map[string]interface{}{
-		"Name":                requestCodes[command],
-		"SessionID":           fmt.Sprintf("0x%08X", client.session),
-		requestCodes[command]: data,
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-	err = client.send(command, params)
-	if err != nil {
-		return nil, nil, err
-	}
-	resp, body, err := client.recv(true)
-	return resp, body, err
-}
-
-//send func
-func (client *Client) send(msgID requestCode, data []byte) error {
-	var buf bytes.Buffer
-	if err := binary.Write(&buf, binary.LittleEndian, Payload{
-		Head:           255,
-		Version:        0,
-		Session:        client.session,
-		SequenceNumber: client.sequenceNumber,
-		MsgID:          int16(msgID),
-		BodyLength:     int32(len(data)) + 2,
-	}); err != nil {
-		return err
-	}
-	err := client.conn.SetDeadline(time.Now().Add(5 * time.Second))
-	if err != nil {
-		return err
-	}
-	err = binary.Write(&buf, binary.LittleEndian, data)
-	if err != nil {
-		return err
-	}
-	err = binary.Write(&buf, binary.LittleEndian, magicEnd)
-	if err != nil {
-		return err
-	}
-	_, err = client.conn.Write(buf.Bytes())
-	if err != nil {
-		return err
-	}
-	client.sequenceNumber++
-	return nil
-}
-
-//recvSize func
-func (client *Client) recvSize(buffer *bytes.Buffer, size uint32) ([]byte, error) {
-	all := uint32(0)
-	for {
-		_, body, err := client.recv(false)
-		if err != nil {
-			return nil, err
-		}
-		all += uint32(len(body))
-		buffer.Write(body)
-		if all == size {
-			break
-		} else if all > size {
-			return nil, fmt.Errorf("invalid read size")
-		}
-	}
-	return nil, nil
-}
-
-//recv func
-func (client *Client) recv(text bool) (*Payload, []byte, error) {
-	var p Payload
-	var b = make([]byte, 20)
-	err := client.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	if err != nil {
-		return nil, nil, err
-	}
-	_, err = client.conn.Read(b)
-	if err != nil {
-		return nil, nil, err
-	}
-	err = binary.Read(bytes.NewReader(b), binary.LittleEndian, &p)
-	if err != nil {
-		return nil, nil, err
-	}
-	client.sequenceNumber += 1
-	if p.BodyLength <= 0 || p.BodyLength >= 100000 {
-		return nil, nil, fmt.Errorf("invalid bodylength: %v", p.BodyLength)
-	}
-	body := make([]byte, p.BodyLength)
-	err = binary.Read(client.conn, binary.LittleEndian, &body)
-	if err != nil {
-		return nil, nil, err
-	}
-	if text && len(body) > 2 && bytes.Compare(body[len(body)-2:], []byte{10, 0}) == 0 {
-		body = body[:len(body)-2]
-	}
-	return &p, body, nil
-}
-
-//parseURL func
-func (client *Client) parseURL(rawURL string) error {
-	l, err := url.Parse(rawURL)
-	if err != nil {
-		return err
-	}
-	username := l.User.Username()
-	password, _ := l.User.Password()
-	l.User = nil
-	if l.Port() == "" {
-		l.Host = fmt.Sprintf("%s:%s", l.Host, "34567")
-	}
-	if username == "" {
-		username = "admin"
-	}
-	if password == "" {
-		password = "admin"
-	}
-	client.login = username
-	client.password = password
-	client.host = l.Host
-	client.stream = strings.Trim(l.EscapedPath(), "/")
-	return nil
-}
-
-func (client *Client) CodecUpdateSPS(val []byte) {
-	if bytes.Compare(val, client.sps) == 0 {
-		return
-	}
-	client.sps = val
-	if len(client.pps) == 0 {
-		return
-	}
-	codecData, err := h264parser.NewCodecDataFromSPSAndPPS(val, client.pps)
-	if err != nil {
-		return
-	}
-	if len(client.CodecData) > 0 {
-		for i, i2 := range client.CodecData {
-			if i2.Type().IsVideo() {
-				client.CodecData[i] = codecData
-			}
-		}
-	} else {
-		client.CodecData = append(client.CodecData, codecData)
-	}
-	client.Signals <- SignalCodecUpdate
-}
-
-func (client *Client) CodecUpdatePPS(val []byte) {
-	if bytes.Compare(val, client.pps) == 0 {
-		return
-	}
-	client.pps = val
-	if len(client.sps) == 0 {
-		return
-	}
-	codecData, err := h264parser.NewCodecDataFromSPSAndPPS(client.sps, val)
-	if err != nil {
-		return
-	}
-	if len(client.CodecData) > 0 {
-		for i, i2 := range client.CodecData {
-			if i2.Type().IsVideo() {
-				client.CodecData[i] = codecData
-			}
-		}
-	} else {
-		client.CodecData = append(client.CodecData, codecData)
-	}
-	client.Signals <- SignalCodecUpdate
-}
-
-func (client *Client) CodecUpdatePCMAlaw() {
-	CodecData := codec.NewPCMAlawCodecData()
-	client.CodecData = append(client.CodecData, CodecData)
-	client.Signals <- SignalCodecUpdate
 }

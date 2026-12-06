@@ -3,6 +3,7 @@ package format
 import (
 	"github.com/deepch/vdk/av/avutil"
 	"github.com/deepch/vdk/format/aac"
+	"github.com/deepch/vdk/format/dvrip"
 	"github.com/deepch/vdk/format/flv"
 	"github.com/deepch/vdk/format/mkv"
 	"github.com/deepch/vdk/format/mp4"
@@ -20,4 +21,5 @@ func RegisterAll() {
 	avutil.DefaultHandlers.Add(aac.Handler)
 	avutil.DefaultHandlers.Add(mkv.Handler)
 	avutil.DefaultHandlers.Add(mkv.WebMHandler)
+	avutil.DefaultHandlers.Add(dvrip.Handler)
 }
