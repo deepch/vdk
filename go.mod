@@ -27,7 +27,7 @@ require (
 	github.com/onsi/ginkgo/v2 v2.9.0 // indirect
 	github.com/pion/datachannel v1.6.2 // indirect
 	github.com/pion/dtls/v2 v2.2.7 // indirect
-	github.com/pion/dtls/v3 v3.1.5 // indirect
+	github.com/pion/dtls/v3 v3.1.14 // indirect
 	github.com/pion/ice v0.7.18 // indirect
 	github.com/pion/ice/v2 v2.3.9 // indirect
 	github.com/pion/ice/v4 v4.3.0 // indirect
@@ -47,6 +47,7 @@ require (
 	github.com/pion/transport v0.14.1 // indirect
 	github.com/pion/transport/v2 v2.2.1 // indirect
 	github.com/pion/transport/v4 v4.0.2 // indirect
+	github.com/pion/transport/v5 v5.0.0 // indirect
 	github.com/pion/turn/v2 v2.1.2 // indirect
 	github.com/pion/turn/v5 v5.0.12 // indirect
 	github.com/power-devops/perfstat v0.0.0-20210106213030-5aafc221ea8c // indirect
