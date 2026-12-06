@@ -55,10 +55,11 @@ flowchart TB
         direction LR
         webrtc["format/webrtcv4<br/>browser"]
         mp4w["format/mp4<br/>file"]
-        fmp4["format/fmp4<br/>MSE, LL-HLS"]
+        fmp4["format/fmp4<br/>MSE"]
+        hlsw["format/hls<br/>HLS, LL-HLS"]
         tsw["format/ts<br/>HLS segments"]
         rtmpw["format/rtmp<br/>publish"]
-        webrtc ~~~ mp4w ~~~ fmp4 ~~~ tsw ~~~ rtmpw
+        webrtc ~~~ mp4w ~~~ fmp4 ~~~ hlsw ~~~ tsw ~~~ rtmpw
     end
 
     in --> pkt --> mid --> out
@@ -173,6 +174,7 @@ vdk
 │   ├── rtsp/       RTSP client (TCP, UDP, RTSPS, MPEG-TS over RTP)
 │   ├── webrtcv4/   WebRTC muxer on pion/webrtc v4
 │   ├── mp4/ fmp4/  MP4 files; fragmented MP4 for MSE and LL-HLS
+│   ├── hls/        live HLS and LL-HLS server: fMP4 segments, parts, blocking reload
 │   ├── ts/         MPEG-TS mux and demux (push or pull)
 │   ├── flv/ rtmp/  FLV, RTMP client and server
 │   ├── mkv/ aac/   Matroska demuxer, raw ADTS
@@ -192,7 +194,8 @@ vdk
 | `format/webrtcv4` | **recommended WebRTC muxer** | browsers, pion/webrtc v4, H.264/H.265/Opus/G.711 |
 | `format/mp4` | stable | MP4 files (H.264, AAC) |
 | `format/fmp4` | stable | fragmented MP4 (H.264, H.265, AAC, Opus): MSE players, HLS, LL-HLS parts |
-| `format/ts` | stable | MPEG-TS files, HLS segments, TS demuxing |
+| `format/hls` | stable | live HLS / LL-HLS from any packet source, as an `http.Handler` |
+| `format/ts` | stable | MPEG-TS files, TS demuxing |
 | `format/flv`, `format/rtmp` | stable | RTMP ingest and publish |
 | `format/mkv`, `format/aac` | stable | Matroska input, raw ADTS AAC |
 | `format/rtspv2` | legacy | channel-based RTSP client used by older projects; replay and proxy modes |

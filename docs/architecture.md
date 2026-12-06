@@ -12,6 +12,7 @@ API reference.
 - [av/pubsub: one writer, many readers](#avpubsub-one-writer-many-readers)
 - [av/relay: a stream table for camera servers](#avrelay-a-stream-table-for-camera-servers)
 - [format/fmp4: fragmented MP4](#formatfmp4-fragmented-mp4)
+- [format/hls: live HLS and LL-HLS](#formathls-live-hls-and-ll-hls)
 - [format/webrtcv4: the WebRTC muxer](#formatwebrtcv4-the-webrtc-muxer)
 - [Codec parsers](#codec-parsers)
 - [Registry: avutil.Open and Create](#registry-avutilopen-and-create)
@@ -340,6 +341,46 @@ MSE and HLS segments, or every ~200 ms for LL-HLS parts.
 `CodecData.Tag()` gives the RFC 6381 string for `MediaSource.isTypeSupported`
 and HLS `CODECS`, e.g. `avc1.42C01F`, `hvc1.1.6.L93.B0`, `mp4a.40.2`.
 
+## format/hls: live HLS and LL-HLS
+
+`hls.Muxer` turns the packets of one live stream into HLS with fMP4
+segments and serves it: it is an `http.Handler` for `index.m3u8`,
+`init.mp4`, `seg/{msn}.m4s` and `part/{msn}.{n}.m4s`.
+
+```mermaid
+flowchart LR
+    pkt["WritePacket"] --> key{"video key frame and<br/>segment ≥ SegmentDuration?"}
+    key -- "yes" --> seg["close part and segment,<br/>open the next one"]
+    key -- "no" --> part{"PartDuration set and the<br/>next frame would overflow the part?"}
+    part -- "yes" --> p["close part"]
+    part -- "no" --> q["queue"]
+    seg & p --> wake["wake blocked requests"]
+```
+
+```go
+m, err := hls.NewMuxer(codecs, hls.Options{
+    SegmentDuration: 2 * time.Second,        // minimum; cut at the next key frame
+    PartDuration:    200 * time.Millisecond, // 0 for plain HLS
+})
+http.Handle("/cam/", http.StripPrefix("/cam/", m))
+for pkt := range packets {
+    m.WritePacket(pkt)
+}
+m.Close()
+```
+
+- Every segment starts with a key frame (`EXT-X-INDEPENDENT-SEGMENTS`);
+  its length is the first GOP boundary after `SegmentDuration`. Set
+  `SegmentDuration` to at least the camera's GOP so
+  `EXT-X-TARGETDURATION` does not have to grow.
+- With `PartDuration`, parts are cut on frame boundaries and never exceed
+  it; `_HLS_msn`/`_HLS_part` requests and the `PRELOAD-HINT` part block
+  until that media exists (at most three target durations).
+- The playlist keeps `Segments` complete segments; two more stay
+  downloadable for slow clients.
+- One video track and at most one audio track; codecs as in
+  `format/fmp4`. Timestamps start at the first key frame.
+
 ## format/webrtcv4: the WebRTC muxer
 
 One `Muxer` is one browser peer, built on
@@ -436,6 +477,7 @@ writing MP4.
 | `pubsub.Queue` | one writer goroutine; any number of cursors, one goroutine each |
 | `relay.Hub`, `relay.Stream` | safe from any goroutine; one `Viewer` per reading goroutine |
 | `fmp4.MovieFragmenter` | one goroutine |
+| `hls.Muxer` | `WritePacket` from one goroutine; `ServeHTTP` from any |
 | `webrtcv4.Muxer` | `WritePacket` and `UpdateCodec` from one goroutine; everything else is safe anywhere |
 | `CodecData` | immutable, share freely |
 | `Packet.Data` | treat as read-only once written to a queue: every reader sees the same slice |
