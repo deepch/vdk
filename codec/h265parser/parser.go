@@ -123,7 +123,9 @@ func IsDataNALU(b []byte) bool {
 }
 
 var StartCodeBytes = []byte{0, 0, 1}
-var AUDBytes = []byte{0, 0, 0, 1, 0x9, 0xf0, 0, 0, 0, 1} // AUD
+// AUDBytes is an H265 access unit delimiter (type 35, any picture type)
+// followed by the start code of the next NAL unit (#96).
+var AUDBytes = []byte{0, 0, 0, 1, 0x46, 0x01, 0x50, 0, 0, 0, 1}
 
 func CheckNALUsType(b []byte) (typ int) {
 	_, typ = SplitNALUs(b)
