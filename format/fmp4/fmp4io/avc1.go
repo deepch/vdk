@@ -2,9 +2,17 @@ package fmp4io
 
 import "github.com/deepch/vdk/utils/bits/pio"
 
-const AVC1 = Tag(0x61766331)
+const (
+	AVC1 = Tag(0x61766331)
+	HVC1 = Tag(0x68766331)
+	HEV1 = Tag(0x68657631)
+	HVCC = Tag(0x68766343)
+)
 
+// AVC1Desc is a visual sample entry. Format selects the box type: zero
+// means avc1; set it to HVC1 (with an HVCC Conf) for H.265.
 type AVC1Desc struct {
+	Format               Tag
 	DataRefIdx           int16
 	Version              int16
 	Revision             int16
@@ -26,11 +34,14 @@ type AVC1Desc struct {
 }
 
 func (a AVC1Desc) Tag() Tag {
+	if a.Format != 0 {
+		return a.Format
+	}
 	return AVC1
 }
 
 func (a AVC1Desc) Marshal(b []byte) (n int) {
-	pio.PutU32BE(b[4:], uint32(AVC1))
+	pio.PutU32BE(b[4:], uint32(a.Tag()))
 	n += a.marshal(b[8:]) + 8
 	pio.PutU32BE(b[0:], uint32(n))
 	return
@@ -210,9 +221,9 @@ func (a *AVC1Desc) Unmarshal(b []byte, offset int) (n int, err error) {
 			return
 		}
 		switch tag {
-		case AVCC:
+		case AVCC, HVCC:
 			{
-				atom := &AVC1Conf{}
+				atom := &AVC1Conf{Type: tag}
 				if _, err = atom.Unmarshal(b[n:n+size], offset+n); err != nil {
 					err = parseErr("avcC", n+offset, err)
 					return
@@ -256,17 +267,23 @@ func (a AVC1Desc) Children() (r []Atom) {
 
 const AVCC = Tag(0x61766343)
 
+// AVC1Conf holds a decoder configuration record: avcC by default, hvcC
+// when Type is HVCC.
 type AVC1Conf struct {
+	Type Tag
 	Data []byte
 	AtomPos
 }
 
 func (a AVC1Conf) Tag() Tag {
+	if a.Type != 0 {
+		return a.Type
+	}
 	return AVCC
 }
 
 func (a AVC1Conf) Marshal(b []byte) (n int) {
-	pio.PutU32BE(b[4:], uint32(AVCC))
+	pio.PutU32BE(b[4:], uint32(a.Tag()))
 	n += a.marshal(b[8:]) + 8
 	pio.PutU32BE(b[0:], uint32(n))
 	return

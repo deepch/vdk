@@ -5,6 +5,7 @@ import (
 
 	"github.com/deepch/vdk/av"
 	"github.com/deepch/vdk/codec/h264parser"
+	"github.com/deepch/vdk/codec/h265parser"
 	"github.com/deepch/vdk/format/fmp4/fmp4io"
 	"github.com/deepch/vdk/format/fmp4/fragment"
 )
@@ -50,6 +51,18 @@ func (f *TrackFragmenter) WritePacket(pkt av.Packet) error {
 		nalus, typ := h264parser.SplitNALUs(pkt.Data)
 		if typ == h264parser.NALU_AVCC {
 			// already there
+			break
+		}
+		b := make([]byte, 0, len(pkt.Data)+3*len(nalus))
+		for _, nalu := range nalus {
+			j := len(nalu)
+			b = append(b, byte(j>>24), byte(j>>16), byte(j>>8), byte(j))
+			b = append(b, nalu...)
+		}
+		pkt.Data = b
+	case h265parser.CodecData:
+		nalus, typ := h265parser.SplitNALUs(pkt.Data)
+		if typ == h265parser.NALU_AVCC {
 			break
 		}
 		b := make([]byte, 0, len(pkt.Data)+3*len(nalus))

@@ -283,9 +283,9 @@ func (a *SampleDesc) Unmarshal(b []byte, offset int) (n int, err error) {
 			return
 		}
 		switch tag {
-		case AVC1:
+		case AVC1, HVC1, HEV1:
 			{
-				atom := &AVC1Desc{}
+				atom := &AVC1Desc{Format: tag}
 				if _, err = atom.Unmarshal(b[n:n+size], offset+n); err != nil {
 					err = parseErr("avc1", n+offset, err)
 					return

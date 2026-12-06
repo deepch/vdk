@@ -10,6 +10,8 @@ API reference.
 - [Layers](#layers)
 - [format/rtsp: the RTSP client](#formatrtsp-the-rtsp-client)
 - [av/pubsub: one writer, many readers](#avpubsub-one-writer-many-readers)
+- [av/relay: a stream table for camera servers](#avrelay-a-stream-table-for-camera-servers)
+- [format/fmp4: fragmented MP4](#formatfmp4-fragmented-mp4)
 - [format/webrtcv4: the WebRTC muxer](#formatwebrtcv4-the-webrtc-muxer)
 - [Codec parsers](#codec-parsers)
 - [Registry: avutil.Open and Create](#registry-avutilopen-and-create)
@@ -134,7 +136,7 @@ flowchart TB
     end
     subgraph plumbing["av/"]
         direction LR
-        avutil["avutil<br/>registry, copy"] ~~~ pubsub["pubsub<br/>fan-out"] ~~~ pktque["pktque<br/>filters"]
+        avutil["avutil<br/>registry, copy"] ~~~ relay["relay<br/>streams"] ~~~ pubsub["pubsub<br/>fan-out"] ~~~ pktque["pktque<br/>filters"]
     end
     subgraph codecs["codec/"]
         direction LR
@@ -278,6 +280,66 @@ flowchart LR
   resolution); cursors notice and wait for the next key frame.
 - `Close` makes every pending and future `ReadPacket` return `io.EOF`.
 
+## av/relay: a stream table for camera servers
+
+`av/relay` is what the RTSPto* servers share: a `Hub` of named streams,
+each with at most one camera session, fanned out to any number of
+viewers through an `av/pubsub` queue.
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Idle: Add (on-demand)
+    [*] --> Connecting: Add (always-on)
+    Idle --> Connecting: first Codecs / Subscribe
+    Connecting --> Running: codecs ready
+    Connecting --> Retry: dial error
+    Running --> Retry: error, EOF,<br/>no packets for PacketTimeout
+    Retry --> Connecting: after RetryDelay
+    Running --> Idle: on-demand,<br/>no viewers for IdleTimeout
+```
+
+```go
+hub := relay.NewHub(ctx, relay.Options{})
+hub.Add("garage", relay.Config{URL: "rtsp://...", OnDemand: true})
+
+st, _ := hub.Get("garage")
+codecs, err := st.Codecs(ctx) // starts the session, waits for SPS/PPS
+v := st.Subscribe()
+defer v.Close()
+for pkt := range v.Packets() {
+    // whole frames; the first one is a key frame
+}
+```
+
+- `Codecs` waits (up to `CodecTimeout`) until the video codec has its
+  parameter sets, so a muxer can be built at once.
+- An always-on stream keeps the last GOP, so a new viewer gets a picture
+  immediately; on-demand streams start at the next key frame.
+- When the camera reconnects with different codecs, `Viewer.Codecs`
+  returns a new generation number; the application rebuilds its muxer
+  (a new init segment, a new SDP).
+- `Options.Dial` replaces the RTSP source, which is how the tests run
+  without a camera.
+
+## format/fmp4: fragmented MP4
+
+`NewMovie(codecs)` builds one init segment (`ftyp` + `moov`) for all
+tracks; `WritePacket` queues packets and `Fragment()` turns everything
+but the last queued packet into a `moof` + `mdat` (the last one is kept
+to know the previous sample's duration). Cut fragments at key frames for
+MSE and HLS segments, or every ~200 ms for LL-HLS parts.
+
+| Codec | Sample entry | Time scale |
+|---|---|---|
+| H.264 | `avc1` + `avcC` | 90000 |
+| H.265 | `hvc1` + `hvcC` | 90000 |
+| AAC | `mp4a` + `esds` | sample rate |
+| Opus | `Opus` + `dOps` | 48000 |
+
+`CodecData.Tag()` gives the RFC 6381 string for `MediaSource.isTypeSupported`
+and HLS `CODECS`, e.g. `avc1.42C01F`, `hvc1.1.6.L93.B0`, `mp4a.40.2`.
+
 ## format/webrtcv4: the WebRTC muxer
 
 One `Muxer` is one browser peer, built on
@@ -372,6 +434,8 @@ writing MP4.
 | demuxers (`rtsp.Client`, `ts.Demuxer`, ...) | one goroutine reads; `Close` from any goroutine unblocks it |
 | muxers (`mp4.Muxer`, ...) | one goroutine writes |
 | `pubsub.Queue` | one writer goroutine; any number of cursors, one goroutine each |
+| `relay.Hub`, `relay.Stream` | safe from any goroutine; one `Viewer` per reading goroutine |
+| `fmp4.MovieFragmenter` | one goroutine |
 | `webrtcv4.Muxer` | `WritePacket` and `UpdateCodec` from one goroutine; everything else is safe anywhere |
 | `CodecData` | immutable, share freely |
 | `Packet.Data` | treat as read-only once written to a queue: every reader sees the same slice |

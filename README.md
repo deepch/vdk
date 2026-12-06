@@ -44,10 +44,11 @@ flowchart TB
 
     subgraph mid["In between (optional)"]
         direction LR
+        relay["av/relay<br/>camera sessions, reconnects"]
         pubsub["av/pubsub<br/>fan-out, GOP cache"]
         pktque["av/pktque<br/>filters, timeline"]
         transcode["av/transcode<br/>(cgo/ffmpeg)"]
-        pubsub ~~~ pktque ~~~ transcode
+        relay ~~~ pubsub ~~~ pktque ~~~ transcode
     end
 
     subgraph out["Muxers (sinks)"]
@@ -157,6 +158,7 @@ The complete program with its HTML page is
 vdk
 ├── av/             core types: CodecData, Packet, Demuxer, Muxer
 │   ├── avutil/     open/create by URL or extension, CopyFile, CopyPackets
+│   ├── relay/      named streams: one camera session, many viewers, reconnects
 │   ├── pubsub/     one writer, many readers; GOP-aligned buffer
 │   ├── pktque/     packet filters: wait key frame, fix time, A/V sync
 │   ├── transcode/  audio transcoding pipeline (needs cgo/ffmpeg)
@@ -182,13 +184,14 @@ vdk
 | Package | Status | Use it for |
 |---|---|---|
 | `av`, `av/avutil` | stable | the interfaces every package implements |
+| `av/relay` | stable | a camera server's stream table: on-demand or always-on sessions, reconnects, instant first frame |
 | `av/pubsub` | stable | fan-out of one live source to many consumers |
 | `av/pktque` | stable | key-frame gating, timestamp fixing, A/V sync filters |
 | `codec/h264parser`, `h265parser`, `aacparser`, `opusparser` | stable | building `CodecData`, splitting NAL units |
 | `format/rtsp` | **recommended RTSP client** | whole access units, H.264/H.265/AAC/G.711/Opus/MPEG-TS, TCP, UDP, RTSPS |
 | `format/webrtcv4` | **recommended WebRTC muxer** | browsers, pion/webrtc v4, H.264/H.265/Opus/G.711 |
 | `format/mp4` | stable | MP4 files (H.264, AAC) |
-| `format/fmp4` | stable | fragmented MP4: MSE players, LL-HLS parts |
+| `format/fmp4` | stable | fragmented MP4 (H.264, H.265, AAC, Opus): MSE players, HLS, LL-HLS parts |
 | `format/ts` | stable | MPEG-TS files, HLS segments, TS demuxing |
 | `format/flv`, `format/rtmp` | stable | RTMP ingest and publish |
 | `format/mkv`, `format/aac` | stable | Matroska input, raw ADTS AAC |

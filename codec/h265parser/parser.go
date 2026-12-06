@@ -123,6 +123,7 @@ func IsDataNALU(b []byte) bool {
 }
 
 var StartCodeBytes = []byte{0, 0, 1}
+
 // AUDBytes is an H265 access unit delimiter (type 35, any picture type)
 // followed by the start code of the next NAL unit (#96).
 var AUDBytes = []byte{0, 0, 0, 1, 0x46, 0x01, 0x50, 0, 0, 0, 1}
@@ -278,7 +279,7 @@ func ParseSPS(sps []byte) (ctx SPSInfo, err error) {
 	if bdlm8, err = br.ReadExponentialGolombCode(); err != nil {
 		return
 	}
-	ctx.bitDepthChromaMinus8 = uint(bdlm8)
+	ctx.bitDepthLumaMinus8 = uint(bdlm8)
 	var bdcm8 uint
 	if bdcm8, err = br.ReadExponentialGolombCode(); err != nil {
 		return
@@ -396,26 +397,14 @@ func parsePTL(br *bits.GolombBitReader, ctx *SPSInfo, maxSubLayersMinus1 uint) e
 	return nil
 }
 
+// updatePTL copies the general profile, tier and level of the SPS.
 func updatePTL(ctx, ptl *SPSInfo) {
 	ctx.generalProfileSpace = ptl.generalProfileSpace
-
-	if ptl.generalTierFlag > ctx.generalTierFlag {
-		ctx.generalLevelIDC = ptl.generalLevelIDC
-
-		ctx.generalTierFlag = ptl.generalTierFlag
-	} else {
-		if ptl.generalLevelIDC > ctx.generalLevelIDC {
-			ctx.generalLevelIDC = ptl.generalLevelIDC
-		}
-	}
-
-	if ptl.generalProfileIDC > ctx.generalProfileIDC {
-		ctx.generalProfileIDC = ptl.generalProfileIDC
-	}
-
-	ctx.generalProfileCompatibilityFlags &= ptl.generalProfileCompatibilityFlags
-
-	ctx.generalConstraintIndicatorFlags &= ptl.generalConstraintIndicatorFlags
+	ctx.generalTierFlag = ptl.generalTierFlag
+	ctx.generalProfileIDC = ptl.generalProfileIDC
+	ctx.generalProfileCompatibilityFlags = ptl.generalProfileCompatibilityFlags
+	ctx.generalConstraintIndicatorFlags = ptl.generalConstraintIndicatorFlags
+	ctx.generalLevelIDC = ptl.generalLevelIDC
 }
 
 func nal2rbsp(nal []byte) []byte {
@@ -464,9 +453,37 @@ func (self CodecData) Resolution() string {
 	return fmt.Sprintf("%vx%v", self.Width(), self.Height())
 }
 
+// Tag returns the RFC 6381 codecs parameter, for example "hvc1.1.6.L93.B0",
+// as MSE and HLS playlists want it.
 func (self CodecData) Tag() string {
-	//return fmt.Sprintf("hvc1.%02X%02X%02X", self.RecordInfo.AVCProfileIndication, self.RecordInfo.ProfileCompatibility, self.RecordInfo.AVCLevelIndication)
-	return "hev1.1.6.L120.90"
+	si := self.SPSInfo
+	space := ""
+	if si.generalProfileSpace > 0 {
+		space = string(rune('A' + si.generalProfileSpace - 1))
+	}
+	// compatibility flags in reverse bit order
+	var compat uint32
+	for i := 0; i < 32; i++ {
+		compat |= ((si.generalProfileCompatibilityFlags >> i) & 1) << (31 - i)
+	}
+	tier := "L"
+	if si.generalTierFlag != 0 {
+		tier = "H"
+	}
+	tag := fmt.Sprintf("hvc1.%s%d.%X.%s%d", space, si.generalProfileIDC, compat, tier, si.generalLevelIDC)
+	// constraint bytes, trailing zero bytes dropped
+	cons := make([]byte, 6)
+	for i := range cons {
+		cons[i] = byte(si.generalConstraintIndicatorFlags >> (40 - 8*i))
+	}
+	last := len(cons)
+	for last > 0 && cons[last-1] == 0 {
+		last--
+	}
+	for _, c := range cons[:last] {
+		tag += fmt.Sprintf(".%X", c)
+	}
+	return tag
 }
 
 func (self CodecData) Bandwidth() string {
@@ -532,151 +549,111 @@ type AVCDecoderConfRecord struct {
 
 var ErrDecconfInvalid = fmt.Errorf("h265parser: AVCDecoderConfRecord invalid")
 
+// Unmarshal parses an HEVCDecoderConfigurationRecord (ISO/IEC 14496-15
+// 8.3.3.1). Parameter set arrays may come in any order; arrays of other NAL
+// unit types (SEI) are skipped.
 func (self *AVCDecoderConfRecord) Unmarshal(b []byte) (n int, err error) {
-	if len(b) < 30 {
+	if len(b) < 23 {
 		err = ErrDecconfInvalid
 		return
 	}
 	self.AVCProfileIndication = b[1]
 	self.ProfileCompatibility = b[2]
 	self.AVCLevelIndication = b[3]
-	self.LengthSizeMinusOne = b[4] & 0x03
-
-	vpscount := int(b[25] & 0x1f)
-	n += 26
-	for i := 0; i < vpscount; i++ {
-		if len(b) < n+2 {
+	self.LengthSizeMinusOne = b[21] & 0x03
+	numArrays := int(b[22])
+	n = 23
+	for i := 0; i < numArrays; i++ {
+		if len(b) < n+3 {
 			err = ErrDecconfInvalid
 			return
 		}
-		vpslen := int(pio.U16BE(b[n:]))
-		n += 2
-
-		if len(b) < n+vpslen {
-			err = ErrDecconfInvalid
-			return
+		typ := b[n] & 0x3f
+		count := int(pio.U16BE(b[n+1:]))
+		n += 3
+		for j := 0; j < count; j++ {
+			if len(b) < n+2 {
+				err = ErrDecconfInvalid
+				return
+			}
+			size := int(pio.U16BE(b[n:]))
+			n += 2
+			if size == 0 || len(b) < n+size {
+				err = ErrDecconfInvalid
+				return
+			}
+			nalu := b[n : n+size]
+			n += size
+			switch typ {
+			case NAL_UNIT_VPS:
+				self.VPS = append(self.VPS, nalu)
+			case NAL_UNIT_SPS:
+				self.SPS = append(self.SPS, nalu)
+			case NAL_UNIT_PPS:
+				self.PPS = append(self.PPS, nalu)
+			}
 		}
-		self.VPS = append(self.VPS, b[n:n+vpslen])
-		n += vpslen
 	}
-
-	if len(b) < n+1 {
+	if len(self.VPS) == 0 || len(self.SPS) == 0 || len(self.PPS) == 0 {
 		err = ErrDecconfInvalid
-		return
-	}
-
-	n++
-	n++
-
-	if len(b) < n+1 {
-		err = ErrDecconfInvalid
-		return
-	}
-	spscount := int(b[n])
-	n++
-
-	for i := 0; i < spscount; i++ {
-		if len(b) < n+2 {
-			err = ErrDecconfInvalid
-			return
-		}
-		spslen := int(pio.U16BE(b[n:]))
-		n += 2
-
-		if len(b) < n+spslen {
-			err = ErrDecconfInvalid
-			return
-		}
-		self.SPS = append(self.SPS, b[n:n+spslen])
-		n += spslen
-	}
-
-	n++
-	n++
-
-	if len(b) < n+1 {
-		err = ErrDecconfInvalid
-		return
-	}
-	ppscount := int(b[n])
-	n++
-
-	for i := 0; i < ppscount; i++ {
-		if len(b) < n+2 {
-			err = ErrDecconfInvalid
-			return
-		}
-		ppslen := int(pio.U16BE(b[n:]))
-		n += 2
-
-		if len(b) < n+ppslen {
-			err = ErrDecconfInvalid
-			return
-		}
-		self.PPS = append(self.PPS, b[n:n+ppslen])
-		n += ppslen
 	}
 	return
 }
 
 func (self AVCDecoderConfRecord) Len() (n int) {
 	n = 23
-	for _, sps := range self.SPS {
-		n += 5 + len(sps)
-	}
-	for _, pps := range self.PPS {
-		n += 5 + len(pps)
-	}
-	for _, vps := range self.VPS {
-		n += 5 + len(vps)
+	for _, set := range [][][]byte{self.VPS, self.SPS, self.PPS} {
+		if len(set) == 0 {
+			continue
+		}
+		n += 3
+		for _, nalu := range set {
+			n += 2 + len(nalu)
+		}
 	}
 	return
 }
 
+// Marshal writes an HEVCDecoderConfigurationRecord (ISO/IEC 14496-15
+// 8.3.3.1) with the profile, tier, level and format fields taken from the
+// parsed SPS. The parameter sets are marked complete, as hvc1 requires.
 func (self AVCDecoderConfRecord) Marshal(b []byte, si SPSInfo) (n int) {
 	b[0] = 1
-	b[1] = self.AVCProfileIndication
-	b[2] = self.ProfileCompatibility
-	b[3] = self.AVCLevelIndication
-	b[21] = 3
-	b[22] = 3
-	n += 23
-	b[n] = (self.VPS[0][0] >> 1) & 0x3f
-	n++
-	b[n] = byte(len(self.VPS) >> 8)
-	n++
-	b[n] = byte(len(self.VPS))
-	n++
-	for _, vps := range self.VPS {
-		pio.PutU16BE(b[n:], uint16(len(vps)))
-		n += 2
-		copy(b[n:], vps)
-		n += len(vps)
+	b[1] = byte(si.generalProfileSpace<<6) | byte(si.generalTierFlag<<5) | byte(si.generalProfileIDC&0x1f)
+	pio.PutU32BE(b[2:], si.generalProfileCompatibilityFlags)
+	pio.PutU16BE(b[6:], uint16(si.generalConstraintIndicatorFlags>>32))
+	pio.PutU32BE(b[8:], uint32(si.generalConstraintIndicatorFlags))
+	b[12] = byte(si.generalLevelIDC)
+	b[13] = 0xf0 // min_spatial_segmentation_idc = 0
+	b[14] = 0
+	b[15] = 0xfc // parallelismType = 0
+	b[16] = 0xfc | byte(si.chromaFormat&0x03)
+	b[17] = 0xf8 | byte(si.bitDepthLumaMinus8&0x07)
+	b[18] = 0xf8 | byte(si.bitDepthChromaMinus8&0x07)
+	b[19] = 0 // avgFrameRate
+	b[20] = 0
+	layers := si.numTemporalLayers
+	if layers == 0 {
+		layers = 1
 	}
-	b[n] = (self.SPS[0][0] >> 1) & 0x3f
-	n++
-	b[n] = byte(len(self.SPS) >> 8)
-	n++
-	b[n] = byte(len(self.SPS))
-	n++
-	for _, sps := range self.SPS {
-		pio.PutU16BE(b[n:], uint16(len(sps)))
-		n += 2
-		copy(b[n:], sps)
-		n += len(sps)
+	b[21] = byte((layers&0x07)<<3) | byte((si.temporalIdNested&1)<<2) | 3
+	n = 23
+	arrays := 0
+	for _, set := range [][][]byte{self.VPS, self.SPS, self.PPS} {
+		if len(set) == 0 {
+			continue
+		}
+		arrays++
+		b[n] = 0x80 | (set[0][0]>>1)&0x3f
+		pio.PutU16BE(b[n+1:], uint16(len(set)))
+		n += 3
+		for _, nalu := range set {
+			pio.PutU16BE(b[n:], uint16(len(nalu)))
+			n += 2
+			n += copy(b[n:], nalu)
+		}
 	}
-	b[n] = (self.PPS[0][0] >> 1) & 0x3f
-	n++
-	b[n] = byte(len(self.PPS) >> 8)
-	n++
-	b[n] = byte(len(self.PPS))
-	n++
-	for _, pps := range self.PPS {
-		pio.PutU16BE(b[n:], uint16(len(pps)))
-		n += 2
-		copy(b[n:], pps)
-		n += len(pps)
-	}
+	b[22] = byte(arrays)
 	return
 }
 

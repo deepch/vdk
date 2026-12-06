@@ -6,6 +6,7 @@ import (
 	"github.com/deepch/vdk/av"
 	"github.com/deepch/vdk/codec/aacparser"
 	"github.com/deepch/vdk/codec/h264parser"
+	"github.com/deepch/vdk/codec/h265parser"
 	"github.com/deepch/vdk/codec/opusparser"
 	"github.com/deepch/vdk/format/fmp4/esio"
 	"github.com/deepch/vdk/format/fmp4/fmp4io"
@@ -37,8 +38,23 @@ func (f *TrackFragmenter) Track() (*fmp4io.Track, error) {
 			ColorTableId:         -1,
 			Conf:                 &fmp4io.AVC1Conf{Data: conf},
 		}
+	case h265parser.CodecData:
+		f.timeScale = 90000
+		sample.SampleDesc.AVC1Desc = &fmp4io.AVC1Desc{
+			Format:               fmp4io.HVC1,
+			DataRefIdx:           1,
+			HorizontalResolution: 72,
+			VorizontalResolution: 72,
+			Width:                int16(cd.Width()),
+			Height:               int16(cd.Height()),
+			FrameCount:           1,
+			Depth:                24,
+			ColorTableId:         -1,
+			Conf:                 &fmp4io.AVC1Conf{Type: fmp4io.HVCC, Data: cd.AVCDecoderConfRecordBytes()},
+		}
 	case aacparser.CodecData:
-		f.timeScale = 48000
+		// one tick per sample, so AAC frame durations are exact
+		f.timeScale = uint32(cd.SampleRate())
 		dc, err := esio.DecoderConfigFromCodecData(cd)
 		if err != nil {
 			return nil, fmt.Errorf("decoding AAC configuration: %w", err)
