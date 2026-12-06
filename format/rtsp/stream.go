@@ -5,6 +5,7 @@ import (
 
 	"github.com/deepch/vdk/av"
 	"github.com/deepch/vdk/format/rtsp/sdp"
+	"github.com/deepch/vdk/format/ts"
 )
 
 type Stream struct {
@@ -20,6 +21,9 @@ type Stream struct {
 	pps        []byte
 	spsChanged bool
 	ppsChanged bool
+
+	// MPEG-TS payload (RFC 2250): demuxes the H.264 video out of it
+	mp2t *ts.Demuxer
 
 	// set when the codec cannot be depacketized; such a stream is not set up
 	unsupported bool

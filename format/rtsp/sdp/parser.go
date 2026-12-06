@@ -31,6 +31,7 @@ type Media struct {
 	PayloadType        int
 	SizeLength         int
 	IndexLength        int
+	MP2T               bool // MPEG-TS payload (RFC 2250)
 }
 
 func Parse(content string) (sess Session, medias []Media) {
@@ -57,6 +58,7 @@ func Parse(content string) (sess Session, medias []Media) {
 						if len(mfields) >= 3 {
 							media.PayloadType, _ = strconv.Atoi(mfields[2])
 						}
+						media.MP2T = media.PayloadType == 33
 						switch media.PayloadType {
 						case 0:
 							media.Type = av.PCM_MULAW
@@ -114,6 +116,8 @@ func Parse(content string) (sess Session, medias []Media) {
 								media.Type = av.PCM_ALAW
 							case "PCMU":
 								media.Type = av.PCM_MULAW
+							case "MP2T":
+								media.MP2T = true
 							}
 							if i, err := strconv.Atoi(keyval[1]); err == nil {
 								media.TimeScale = i

@@ -873,6 +873,11 @@ func (self *Stream) timeScale() int {
 }
 
 func (self *Stream) makeCodecData() (err error) {
+	if self.Sdp.MP2T && self.mp2t == nil {
+		// The SPS and PPS come in band.
+		self.useMP2T()
+		return
+	}
 	media := self.Sdp
 	if (media.PayloadType >= 96 && media.PayloadType <= 127) || media.Type == av.H264 || media.Type == av.AAC {
 		switch media.Type {
@@ -1151,7 +1156,7 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 	}
 
 	if self.client != nil && self.client.DebugRtp {
-		fmt.Println("rtp: packet", self.CodecData.Type(), "len", len(packet))
+		fmt.Println("rtp: packet", self.Sdp.Type, "len", len(packet))
 		dumpsize := len(packet)
 		if dumpsize > 32 {
 			dumpsize = 32
@@ -1260,6 +1265,10 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 		96-127	dynamic	?			[RFC3551]
 	*/
 	//payloadType := packet[1]&0x7f
+
+	if self.mp2t != nil {
+		return self.handleMP2TPayload(payload[:end-payloadOffset])
+	}
 
 	switch self.Sdp.Type {
 	case av.H264, av.H265:

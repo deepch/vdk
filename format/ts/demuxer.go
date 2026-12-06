@@ -138,14 +138,49 @@ func (self *Demuxer) payloadEnd() (n int, err error) {
 }
 
 func (self *Demuxer) readTSPacket() (err error) {
+	if _, err = io.ReadFull(self.r, self.tshdr); err != nil {
+		return
+	}
+	return self.handleTS()
+}
+
+// Feed demuxes b, a whole number of 188-byte TS packets, for sources that
+// push the stream in chunks, such as RTP (RFC 2250). A frame is complete
+// when the next PES packet of its stream starts; take frames with Pop.
+// Packets that fail to parse are skipped and the first error is returned.
+func (self *Demuxer) Feed(b []byte) (err error) {
+	if len(b)%188 != 0 {
+		err = fmt.Errorf("ts: %d bytes is not a whole number of packets", len(b))
+	}
+	for ; len(b) >= 188; b = b[188:] {
+		copy(self.tshdr, b[:188])
+		if herr := self.handleTS(); herr != nil && err == nil {
+			err = herr
+		}
+	}
+	return
+}
+
+// Pop returns the oldest frame demuxed by Feed and the TS stream type of
+// its stream (tsio.ElementaryStreamType*).
+func (self *Demuxer) Pop() (pkt av.Packet, streamType uint8, ok bool) {
+	if len(self.pkts) == 0 {
+		return
+	}
+	pkt = self.pkts[0]
+	self.pkts[0] = av.Packet{}
+	self.pkts = self.pkts[1:]
+	if int(pkt.Idx) < len(self.streams) {
+		streamType = self.streams[pkt.Idx].streamType
+	}
+	return pkt, streamType, true
+}
+
+func (self *Demuxer) handleTS() (err error) {
 	var hdrlen int
 	var pid uint16
 	var start bool
 	var iskeyframe bool
-
-	if _, err = io.ReadFull(self.r, self.tshdr); err != nil {
-		return
-	}
 
 	if pid, start, iskeyframe, hdrlen, err = tsio.ParseTSHeader(self.tshdr); err != nil {
 		return
@@ -227,11 +262,13 @@ func (self *Stream) payloadEnd() (n int, err error) {
 	if payload == nil {
 		return
 	}
+	// Drop the PES packet even when it is broken, or every later one
+	// fails too.
+	self.data = nil
 	if self.datalen != 0 && len(payload) != self.datalen {
 		err = fmt.Errorf("ts: packet size mismatch size=%d correct=%d", len(payload), self.datalen)
 		return
 	}
-	self.data = nil
 	switch self.streamType {
 	case tsio.ElementaryStreamTypeAlignmentDescriptor:
 		if self.CodecData == nil {
