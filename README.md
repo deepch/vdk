@@ -1,7 +1,8 @@
-# vdk
+# vdk — Video Development Kit
 
-Pure-Go building blocks for video streaming servers: RTSP and RTMP
-clients, MP4, fMP4, MPEG-TS, FLV and MKV containers, a WebRTC muxer, H.264,
+vdk (Video Development Kit) is a Go library of pure-Go building blocks for
+video streaming servers: RTSP, RTMP and DVRIP clients, MP4, fMP4, MPEG-TS,
+FLV and Matroska (MKV) containers, a WebRTC muxer, H.264,
 H.265, AAC and Opus parsers, and a GOP-aware fan-out queue. No cgo is
 needed except for the optional ffmpeg bindings.
 
@@ -39,7 +40,9 @@ flowchart TB
         mp4r["format/mp4"]
         tsr["format/ts"]
         flvr["format/flv"]
-        rtsp ~~~ rtmp ~~~ mp4r ~~~ tsr ~~~ flvr
+        mkvr["format/mkv"]
+        dvrip["format/dvrip<br/>DVRIP cameras"]
+        rtsp ~~~ rtmp ~~~ mp4r ~~~ tsr ~~~ flvr ~~~ mkvr ~~~ dvrip
     end
 
     pkt(("av.Packet<br/>+ []av.CodecData"))
@@ -61,7 +64,8 @@ flowchart TB
         hlsw["format/hls<br/>HLS, LL-HLS"]
         tsw["format/ts<br/>HLS segments"]
         rtmpw["format/rtmp<br/>publish"]
-        webrtc ~~~ mp4w ~~~ fmp4 ~~~ hlsw ~~~ tsw ~~~ rtmpw
+        mkvw["format/mkv<br/>file or live"]
+        webrtc ~~~ mp4w ~~~ fmp4 ~~~ hlsw ~~~ tsw ~~~ rtmpw ~~~ mkvw
     end
 
     in --> pkt --> mid --> out
@@ -115,11 +119,54 @@ UDP by itself when the server answers `461 Unsupported Transport`. For
 ### Copy anything to anything
 
 ```go
-format.RegisterAll() // mp4, ts, flv, rtmp, rtsp, aac handlers
+format.RegisterAll() // mp4, ts, flv, rtmp, rtsp, aac, mkv, webm, dvrip handlers
 
 src, _ := avutil.Open("rtsp://192.168.1.10/stream")
 dst, _ := avutil.Create("out.ts")
 avutil.CopyFile(dst, src) // WriteHeader, packets until EOF, WriteTrailer
+```
+
+### Record to Matroska
+
+```go
+f, err := os.Create("cam.mkv")
+if err != nil {
+	return err
+}
+defer f.Close()
+
+m := mkv.NewMuxer(f) // *os.File is seekable: Cues, SeekHead and duration
+if err = m.WriteHeader(streams); err != nil {
+	return err
+}
+for {
+	pkt, err := camera.ReadPacket()
+	if err != nil {
+		break
+	}
+	if err = m.WritePacket(pkt); err != nil {
+		break
+	}
+}
+return m.WriteTrailer()
+```
+
+Given a writer that cannot seek (a pipe, an `http.ResponseWriter`),
+`mkv.NewMuxer` writes a live stream instead: clusters of unknown size,
+every packet flushed as it is written; `m.Live()` reports which mode it
+chose. `mkv.NewDemuxer(r)` reads `.mkv` and `.webm` back and returns
+errors, never panics, on a damaged file. A DVRIP camera records the same
+way in one call:
+
+```go
+c, err := dvrip.DialTimeout("dvrip://admin:pass@192.168.1.20/Main", 5*time.Second)
+if err != nil {
+	return err
+}
+defer c.Close()
+f, _ := os.Create("cam.mkv")
+defer f.Close()
+err = c.Record(ctx, f) // starts at a key frame; until ctx is done or the stream ends
 ```
 
 ### Serve one camera to many browsers
@@ -179,7 +226,9 @@ vdk
 │   ├── hls/        live HLS and LL-HLS server: fMP4 segments, parts, blocking reload
 │   ├── ts/         MPEG-TS mux and demux (push or pull)
 │   ├── flv/ rtmp/  FLV, RTMP client and server
-│   ├── mkv/ aac/   Matroska demuxer, raw ADTS
+│   ├── mkv/        Matroska muxer and demuxer (.mkv; .webm read only)
+│   ├── dvrip/      DVRIP (Xiongmai) camera client, Record to Matroska
+│   ├── aac/        raw ADTS
 │   └── ...         legacy and special-purpose, see below
 ├── cgo/ffmpeg/     optional ffmpeg decoders and encoders (cgo)
 └── utils/bits/     bit readers, big-endian helpers
@@ -199,11 +248,13 @@ vdk
 | `format/hls` | stable | live HLS / LL-HLS from any packet source, as an `http.Handler` |
 | `format/ts` | stable | MPEG-TS files, TS demuxing |
 | `format/flv`, `format/rtmp` | stable | RTMP ingest and publish; `rtmps://`; H.265 as Enhanced RTMP (`hvc1`), as YouTube and ffmpeg expect |
-| `format/mkv`, `format/aac` | stable | Matroska input, raw ADTS AAC |
+| `format/mkv` | stable | Matroska read and write: H.264, H.265, AAC, G.711 A-law/µ-law, PCM, Opus; files with Cues and duration, or a live stream to any `io.Writer`; `.webm` read only |
+| `format/dvrip` | stable | DVRIP (Xiongmai) cameras: `dvrip://` URLs, H.264/H.265 and G.711 A-law, `Client.Record` to Matroska |
+| `format/aac` | stable | raw ADTS AAC |
 | `format/rtspv2` | legacy | channel-based RTSP client used by older projects; replay and proxy modes |
 | `format/webrtcv3` | legacy | pion v3 muxer; depends on `pion/dtls/v2`, which has unfixed advisories. Move to `webrtcv4` |
 | `format/webrtc` | legacy | first WebRTC muxer |
-| `format/mp4f`, `format/mp4m`, `format/mse`, `format/nvr`, `format/raw`, `format/dvrip` | special-purpose | fMP4 writers used by RTSPtoWeb, MSE over HTTP, NVR storage, raw dumps, DVRIP (Xiongmai) cameras |
+| `format/mp4f`, `format/mp4m`, `format/mse`, `format/nvr`, `format/raw` | special-purpose | fMP4 writers used by RTSPtoWeb, MSE over HTTP, NVR storage, raw dumps |
 | `cgo/ffmpeg`, `av/transcode` | optional | decoding and audio transcoding; needs ffmpeg headers and cgo |
 
 ## Projects built on vdk
