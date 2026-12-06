@@ -251,6 +251,40 @@ func TestSession(t *testing.T) {
 	}
 }
 
+// A viewer that closes its peer connection before DELETE still gets 200.
+func TestDeleteAfterPeerClosed(t *testing.T) {
+	q, stop := source(t)
+	defer stop()
+	srv := &Server{Options: lanOptions, Open: func(string) (av.DemuxCloser, error) { return q.DelayedGopCount(1), nil }}
+	defer srv.Close()
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	v, offer := newViewer(t)
+	res := post(t, ts.URL+"/cam", "", offer)
+	answer, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("POST: %d", res.StatusCode)
+	}
+	v.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: string(answer)})
+	select {
+	case <-v.tracks:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no track")
+	}
+	v.pc.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for srv.Sessions() != 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := srv.Sessions(); n != 0 {
+		t.Fatalf("sessions after peer close %d", n)
+	}
+	if code := del(t, ts.URL+res.Header.Get("Location"), ""); code != http.StatusOK {
+		t.Fatalf("DELETE after peer close: %d", code)
+	}
+}
+
 func TestRequests(t *testing.T) {
 	srv := &Server{Options: lanOptions, Open: func(string) (av.DemuxCloser, error) { return nil, ErrNotFound }}
 	ts := httptest.NewServer(srv)

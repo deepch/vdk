@@ -24,6 +24,11 @@ var ErrNotFound = errors.New("whep: stream not found")
 // maxOffer bounds the SDP offer body.
 const maxOffer = 64 << 10
 
+// endedTTL keeps the Location of a session that ended by itself (the
+// viewer closed its peer connection) valid, so the DELETE that usually
+// follows still gets 200.
+var endedTTL = 30 * time.Second
+
 // Server is a WHEP endpoint. Each stream is a URL: a viewer POSTs its SDP
 // offer to it and gets 201 Created, the SDP answer and a Location naming
 // the session; DELETE on the Location hangs up.
@@ -59,16 +64,23 @@ type Server struct {
 }
 
 type session struct {
-	name string
-	mux  *Muxer
-	src  av.DemuxCloser
+	name  string
+	mux   *Muxer
+	src   av.DemuxCloser
+	ended bool // guarded by Server.mu
 }
 
 // Sessions returns the number of viewers.
 func (s *Server) Sessions() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.sessions)
+	n := 0
+	for _, ss := range s.sessions {
+		if !ss.ended {
+			n++
+		}
+	}
+	return n
 }
 
 // Close hangs up every viewer. Later offers get 503.
@@ -254,10 +266,15 @@ func (s *Server) serve(id string, ss *session) {
 		ss.mux.Close()
 		ss.src.Close()
 		s.mu.Lock()
-		if s.sessions[id] == ss {
-			delete(s.sessions, id)
-		}
+		ss.ended = true
 		s.mu.Unlock()
+		time.AfterFunc(endedTTL, func() {
+			s.mu.Lock()
+			if s.sessions[id] == ss {
+				delete(s.sessions, id)
+			}
+			s.mu.Unlock()
+		})
 	}()
 	select {
 	case <-ss.mux.Connected():
