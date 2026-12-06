@@ -208,3 +208,23 @@ rules, with diagrams. API reference: [pkg.go.dev](https://pkg.go.dev/github.com/
 ## License
 
 MIT, see [LICENSE](LICENSE).
+
+## Acknowledgements
+
+vdk stands on the work of others. Thank you to:
+
+- [JOY4](https://github.com/nareix/joy4) by nareix: vdk began as its
+  fork. The `av` model, the codec parsers and the MP4, MPEG-TS, FLV, RTMP
+  and RTSP packages grew from it.
+- [mp4ff](https://github.com/Eyevinn/mp4ff) by Eyevinn Technology: the
+  reference for fragmented MP4 and CMAF behind `format/fmp4`.
+- [FFmpeg](https://ffmpeg.org): the AAC configuration tables in
+  `codec/aacparser` follow libavcodec, and `cgo/ffmpeg` binds its codecs.
+- [Pion](https://github.com/pion): `webrtc`, `rtp`, `rtcp` and
+  `interceptor` carry everything WebRTC in vdk.
+- [gobwas/ws](https://github.com/gobwas/ws),
+  [google/uuid](https://github.com/google/uuid) and
+  [gopsutil](https://github.com/shirou/gopsutil), used by `format/mse`,
+  `format/rtspv2` and `format/nvr`.
+- Everyone who sent a fix or a feature:
+  [contributors](https://github.com/deepch/vdk/graphs/contributors).
