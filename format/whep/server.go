@@ -253,9 +253,9 @@ func streams(ctx context.Context, src av.DemuxCloser) ([]av.CodecData, error) {
 
 // requestPath is the path the viewer used, before http.StripPrefix.
 func requestPath(r *http.Request) string {
-	p := r.URL.Path
+	p := r.URL.EscapedPath()
 	if u, err := url.ParseRequestURI(r.RequestURI); err == nil && u.Path != "" {
-		p = u.Path
+		p = u.EscapedPath()
 	}
 	return strings.TrimRight(p, "/")
 }
