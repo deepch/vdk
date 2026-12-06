@@ -5,8 +5,7 @@ clients, MP4, fMP4, MPEG-TS, FLV and MKV containers, a WebRTC muxer, H.264,
 H.265, AAC and Opus parsers, and a GOP-aware fan-out queue. No cgo is
 needed except for the optional ffmpeg bindings.
 
-vdk started as a fork of [JOY4](https://github.com/nareix/joy4) by
-nareix and powers [RTSPtoWebRTC](https://github.com/deepch/RTSPtoWebRTC),
+vdk powers [RTSPtoWebRTC](https://github.com/deepch/RTSPtoWebRTC),
 [RTSPtoWeb](https://github.com/deepch/RTSPtoWeb) and
 [RTSPtoWSMP4f](https://github.com/deepch/RTSPtoWSMP4f).
 
@@ -208,4 +207,4 @@ rules, with diagrams. API reference: [pkg.go.dev](https://pkg.go.dev/github.com/
 
 ## License
 
-MIT. Based on [JOY4](https://github.com/nareix/joy4) by nareix.
+MIT, see [LICENSE](LICENSE).
