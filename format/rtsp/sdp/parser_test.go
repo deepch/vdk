@@ -2,10 +2,12 @@ package sdp
 
 import (
 	"testing"
+
+	"github.com/deepch/vdk/av"
 )
 
 func TestParse(t *testing.T) {
-	infos := Decode(`
+	_, medias := Parse(`
 v=0
 o=- 1459325504777324 1 IN IP4 192.168.0.123
 s=RTSP/RTP stream from Network Video Server
@@ -40,5 +42,23 @@ a=rtpmap:0 PCMU/8000
 a=Media_header:MEDIAINFO=494D4B48010100000400010010710110401F000000FA000000000000000000000000000000000000;
 a=appversion:1.0
 `)
-	t.Logf("%v", infos)
+	want := []av.CodecType{av.H264, av.AAC, av.PCM_MULAW}
+	if len(medias) != len(want) {
+		t.Fatalf("got %d medias, want %d", len(medias), len(want))
+	}
+	for i, m := range medias {
+		if m.Type != want[i] {
+			t.Errorf("media %d: type %v, want %v", i, m.Type, want[i])
+		}
+	}
+	if len(medias[0].SpropParameterSets) != 2 || medias[1].TimeScale != 16000 {
+		t.Errorf("fmtp not parsed: %+v %+v", medias[0], medias[1])
+	}
+}
+
+// A media line without a port must not panic (#135).
+func TestParseShortMediaLine(t *testing.T) {
+	for _, line := range []string{"m=video", "m=audio", "m="} {
+		Parse("v=0\r\n" + line + "\r\na=rtpmap:96 H264/90000\r\n")
+	}
 }
