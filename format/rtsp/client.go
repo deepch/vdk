@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -22,10 +23,12 @@ import (
 	"github.com/deepch/vdk/codec/aacparser"
 	"github.com/deepch/vdk/codec/h264parser"
 	"github.com/deepch/vdk/format/rtsp/sdp"
-	"github.com/deepch/vdk/utils/bits/pio"
 )
 
 var ErrCodecDataChange = fmt.Errorf("rtsp: codec data change, please call HandleCodecDataChange()")
+
+// errUnsupportedCodec marks a stream whose codec cannot be depacketized.
+var errUnsupportedCodec = fmt.Errorf("rtsp: unsupported codec")
 
 var DebugRtp = false
 var DebugRtsp = false
@@ -277,15 +280,8 @@ func (self *Client) parseBlockHeader(h []byte) (length int, no int, valid bool) 
 			return
 		}
 
-		timestamp := binary.BigEndian.Uint32(h[8:12])
-		if stream.firsttimestamp != 0 {
-			timestamp -= stream.firsttimestamp
-			if timestamp < stream.timestamp {
-				return
-			} else if timestamp-stream.timestamp > uint32(stream.timeScale()*60*60) {
-				return
-			}
-		}
+		// The timestamp is not checked: a camera that resets its clock
+		// mid-session would otherwise be skipped forever.
 	} else { // rtcp
 	}
 
@@ -612,12 +608,41 @@ func (self *Client) ReadResponse() (res Response, err error) {
 	return
 }
 
+// SetupAll sets up every stream the client can depacketize, without
+// audio when DisableAudio is set. Unsupported streams are skipped: their
+// codec data would never become ready.
 func (self *Client) SetupAll() (err error) {
-	idx := []int{}
-	for i := range self.streams {
-		idx = append(idx, i)
+	idx := self.setupIndexes()
+	if len(idx) == 0 {
+		return fmt.Errorf("rtsp: no supported stream")
 	}
 	return self.Setup(idx)
+}
+
+// setupIndexes returns the streams SetupAll sets up.
+func (self *Client) setupIndexes() []int {
+	idx := []int{}
+	for i, stream := range self.streams {
+		if stream.unsupported {
+			continue
+		}
+		if self.DisableAudio && stream.isAudio() {
+			continue
+		}
+		idx = append(idx, i)
+	}
+	return idx
+}
+
+func (self *Stream) isAudio() bool {
+	if self.CodecData != nil {
+		return self.CodecData.Type().IsAudio()
+	}
+	if self.Sdp.Type != 0 {
+		return self.Sdp.Type.IsAudio()
+	}
+	// Static payload types without an rtpmap: 0 PCMU, 8 PCMA.
+	return self.Sdp.PayloadType == 0 || self.Sdp.PayloadType == 8
 }
 
 func (self *Client) Setup(idx []int) (err error) {
@@ -703,6 +728,8 @@ func (self *Client) Describe() (streams []sdp.Media, err error) {
 		if err = stream.makeCodecData(); err != nil && DebugRtsp {
 			fmt.Println("rtsp: makeCodecData error", err)
 		}
+		stream.unsupported = errors.Is(err, errUnsupportedCodec)
+		err = nil
 		self.streams = append(self.streams, stream)
 		streams = append(streams, media)
 	}
@@ -812,6 +839,10 @@ func (self *Stream) makeCodecData() (err error) {
 				err = fmt.Errorf("rtsp: aac sdp config invalid: %s", err)
 				return
 			}
+		case av.H265:
+			if err = self.makeH265CodecData(); err != nil {
+				return
+			}
 		case av.OPUS:
 			channelLayout := av.CH_MONO
 			if media.ChannelCount == 2 {
@@ -820,7 +851,7 @@ func (self *Stream) makeCodecData() (err error) {
 
 			self.CodecData = codec.NewOpusCodecData(media.TimeScale, channelLayout)
 		default:
-			err = fmt.Errorf("rtsp: Type=%d unsupported", media.Type)
+			err = fmt.Errorf("%w: Type=%d", errUnsupportedCodec, media.Type)
 			return
 		}
 	} else {
@@ -832,7 +863,7 @@ func (self *Stream) makeCodecData() (err error) {
 			self.CodecData = codec.NewPCMAlawCodecData()
 
 		default:
-			err = fmt.Errorf("rtsp: PayloadType=%d unsupported", media.PayloadType)
+			err = fmt.Errorf("%w: PayloadType=%d", errUnsupportedCodec, media.PayloadType)
 			return
 		}
 	}
@@ -886,16 +917,12 @@ func (self *Stream) handleH264Payload(timestamp uint32, packet []byte) (err erro
 	*/
 	switch {
 	case naluType >= 1 && naluType <= 5:
+		// One slice of the current picture; handleRtpPacket emits the
+		// whole access unit. The block buffer is reused, so copy.
 		if naluType == 5 {
-			self.pkt.IsKeyFrame = true
+			self.auKey = true
 		}
-		self.gotpkt = true
-		// raw nalu to avcc
-		b := make([]byte, 4+len(packet))
-		pio.PutU32BE(b[0:4], uint32(len(packet)))
-		copy(b[4:], packet)
-		self.pkt.Data = b
-		self.timestamp = timestamp
+		self.au = append(self.au, append([]byte(nil), packet...))
 
 	case naluType == 7: // sps
 		if self.client != nil && self.client.DebugRtp {
@@ -1162,9 +1189,27 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 	//payloadType := packet[1]&0x7f
 
 	switch self.Sdp.Type {
-	case av.H264:
-		if err = self.handleH264Payload(timestamp, payload); err != nil {
+	case av.H264, av.H265:
+		// A new timestamp starts a new picture: the previous one is
+		// complete even if its marker packet was lost.
+		if timestamp != self.auTS {
+			self.flushAU()
+			// A fragment whose end packet was lost cannot continue
+			// into another picture.
+			self.fuStarted = false
+			self.fuBuffer = nil
+		}
+		self.auTS = timestamp
+		if self.Sdp.Type == av.H265 {
+			err = self.handleH265Payload(payload)
+		} else {
+			err = self.handleH264Payload(timestamp, payload)
+		}
+		if err != nil {
 			return
+		}
+		if packet[1]&0x80 != 0 { // marker: last packet of the picture
+			self.flushAU()
 		}
 
 	case av.AAC:
@@ -1173,14 +1218,10 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 			return
 		}
 		payload = payload[4:] // TODO: remove this hack
-		self.gotpkt = true
-		self.pkt.Data = payload
-		self.timestamp = timestamp
+		self.out = append(self.out, frame{data: append([]byte(nil), payload...), ts: timestamp})
 
 	default:
-		self.gotpkt = true
-		self.pkt.Data = payload
-		self.timestamp = timestamp
+		self.out = append(self.out, frame{data: append([]byte(nil), payload...), ts: timestamp})
 	}
 
 	return
@@ -1244,39 +1285,32 @@ func (self *Client) handleBlock(block []byte) (pkt av.Packet, ok bool, err error
 		}
 	}
 
-	if stream.gotpkt {
-		/*
-			TODO: sync AV by rtcp NTP timestamp
-			TODO: handle timestamp overflow
-			https://tools.ietf.org/html/rfc3550
-			A receiver can then synchronize presentation of the audio and video packets by relating
-			their RTP timestamps using the timestamp pairs in RTCP SR packets.
-		*/
-		if stream.firsttimestamp == 0 {
-			stream.firsttimestamp = stream.timestamp
-		}
-		stream.timestamp -= stream.firsttimestamp
-
-		ok = true
-		pkt = stream.pkt
-		pkt.Time = time.Duration(stream.timestamp) * time.Second / time.Duration(stream.timeScale())
-		pkt.Idx = int8(self.setupMap[i])
-
-		if pkt.Time < stream.lasttime || pkt.Time-stream.lasttime > time.Minute*30 {
-			err = fmt.Errorf("rtp: time invalid stream#%d time=%v lasttime=%v", pkt.Idx, pkt.Time, stream.lasttime)
-			return
-		}
-		stream.lasttime = pkt.Time
-
-		if self.DebugRtp {
-			fmt.Println("rtp: pktout", pkt.Idx, pkt.Time, len(pkt.Data))
-		}
-
-		stream.pkt = av.Packet{}
-		stream.gotpkt = false
-	}
-
+	pkt, ok = self.popPacket(i)
 	return
+}
+
+// popPacket returns the oldest ready frame of stream i.
+//
+// TODO: sync AV by RTCP SR NTP timestamps (RFC 3550); each stream's Time
+// starts at its own first packet.
+func (self *Client) popPacket(i int) (pkt av.Packet, ok bool) {
+	stream := self.streams[i]
+	if len(stream.out) == 0 {
+		return
+	}
+	f := stream.out[0]
+	stream.out[0] = frame{}
+	stream.out = stream.out[1:]
+	pkt = av.Packet{
+		Data:       f.data,
+		IsKeyFrame: f.key,
+		Idx:        int8(self.setupMap[i]),
+		Time:       stream.time(f.ts),
+	}
+	if self.DebugRtp {
+		fmt.Println("rtp: pktout", pkt.Idx, pkt.Time, len(pkt.Data))
+	}
+	return pkt, true
 }
 
 func (self *Client) readPacket() (pkt av.Packet, err error) {
@@ -1285,6 +1319,15 @@ func (self *Client) readPacket() (pkt av.Packet, err error) {
 	}
 
 	for {
+		// One RTP packet can complete two frames: the previous picture
+		// (timestamp change) and its own (marker).
+		for i := range self.streams {
+			var ok bool
+			if pkt, ok = self.popPacket(i); ok {
+				return
+			}
+		}
+
 		var res Response
 		for {
 			if res, err = self.poll(); err != nil {

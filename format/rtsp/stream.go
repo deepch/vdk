@@ -12,18 +12,73 @@ type Stream struct {
 	Sdp    sdp.Media
 	client *Client
 
-	// h264
+	// h264 and h265
 	fuStarted  bool
 	fuBuffer   []byte
+	vps        []byte // h265 only
 	sps        []byte
 	pps        []byte
 	spsChanged bool
 	ppsChanged bool
 
-	gotpkt         bool
-	pkt            av.Packet
-	timestamp      uint32
-	firsttimestamp uint32
+	// set when the codec cannot be depacketized; such a stream is not set up
+	unsupported bool
 
-	lasttime time.Duration
+	// H.264/H.265 access unit being assembled: every slice NAL unit of one
+	// picture, which share an RTP timestamp. It is complete at the RTP
+	// marker bit or when the timestamp changes.
+	au    [][]byte
+	auTS  uint32
+	auKey bool
+
+	// frames ready to be returned by ReadPacket, oldest first
+	out []frame
+
+	// RTP timeline, unwrapped past the 32-bit overflow
+	haveTS bool
+	lastTS uint32
+	extTS  int64
+}
+
+// frame is one depacketized media frame with its RTP timestamp.
+type frame struct {
+	data []byte
+	ts   uint32
+	key  bool
+}
+
+// time converts an RTP timestamp to a time since the first packet of
+// the stream. It is the presentation time: with B-frames it goes back a
+// little. 32-bit wrap-around is unwrapped.
+func (self *Stream) time(ts uint32) time.Duration {
+	if !self.haveTS {
+		self.haveTS = true
+		self.lastTS = ts
+	}
+	self.extTS += int64(int32(ts - self.lastTS))
+	self.lastTS = ts
+	// Split seconds and remainder so long sessions do not overflow.
+	rate := int64(self.timeScale())
+	sec, rem := self.extTS/rate, self.extTS%rate
+	return time.Duration(sec)*time.Second + time.Duration(rem)*time.Second/time.Duration(rate)
+}
+
+// flushAU queues the access unit being assembled as one AVCC packet.
+func (self *Stream) flushAU() {
+	if len(self.au) == 0 {
+		return
+	}
+	size := 0
+	for _, nalu := range self.au {
+		size += 4 + len(nalu)
+	}
+	b := make([]byte, 0, size)
+	for _, nalu := range self.au {
+		n := len(nalu)
+		b = append(b, byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
+		b = append(b, nalu...)
+	}
+	self.out = append(self.out, frame{data: b, ts: self.auTS, key: self.auKey})
+	self.au = self.au[:0]
+	self.auKey = false
 }

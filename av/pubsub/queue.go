@@ -1,4 +1,6 @@
-// Packege pubsub implements publisher-subscribers model used in multi-channel streaming.
+// Package pubsub implements the publisher-subscribers model used in
+// multi-channel streaming: one writer, any number of readers, each with
+// its own cursor into a shared buffer of recent packets.
 package pubsub
 
 import (
@@ -20,42 +22,71 @@ import (
 // oldest          latest
 //
 
-// One publisher and multiple subscribers thread-safe packet buffer queue.
+// DefaultMaxPackets bounds the buffer when key frames are rare or absent
+// (audio-only streams).
+const DefaultMaxPackets = 4096
+
+// Queue is a thread-safe packet buffer with one publisher and many
+// subscribers. Once a stream has video, the buffer starts at a key frame
+// and holds at most MaxGopCount groups of pictures, so any cursor can
+// start decoding at once; only a GOP longer than MaxPackets is cut.
 type Queue struct {
 	buf                      *pktque.Buf
-	head, tail               int
 	lock                     *sync.RWMutex
 	cond                     *sync.Cond
 	curgopcount, maxgopcount int
+	maxpkts                  int
 	streams                  []av.CodecData
 	videoidx                 int
 	closed                   bool
+	gen                      int // bumped when WriteHeader replaces codecs
 }
 
+// NewQueue creates a queue that keeps two GOPs.
 func NewQueue() *Queue {
 	q := &Queue{}
 	q.buf = pktque.NewBuf()
 	q.maxgopcount = 2
+	q.maxpkts = DefaultMaxPackets
 	q.lock = &sync.RWMutex{}
 	q.cond = sync.NewCond(q.lock.RLocker())
 	q.videoidx = -1
 	return q
 }
 
+// SetMaxGopCount sets how many complete GOPs are kept (at least 1).
 func (self *Queue) SetMaxGopCount(n int) {
 	self.lock.Lock()
-	self.maxgopcount = n
+	self.maxgopcount = max(n, 1)
 	self.lock.Unlock()
-	return
 }
 
+// SetMaxPackets caps the number of buffered packets (at least 1).
+func (self *Queue) SetMaxPackets(n int) {
+	self.lock.Lock()
+	self.maxpkts = max(n, 1)
+	self.lock.Unlock()
+}
+
+// WriteHeader sets the codecs. When they replace earlier ones, buffered
+// packets are dropped: they cannot be decoded with the new codecs, and
+// cursors continue from the next key frame.
 func (self *Queue) WriteHeader(streams []av.CodecData) error {
 	self.lock.Lock()
 
+	if self.streams != nil {
+		for self.buf.Count > 0 {
+			self.buf.Pop()
+		}
+		self.curgopcount = 0
+		self.gen++
+	}
 	self.streams = streams
+	self.videoidx = -1
 	for i, stream := range streams {
-		if stream.Type().IsVideo() {
+		if stream != nil && stream.Type().IsVideo() {
 			self.videoidx = i
+			break
 		}
 	}
 	self.cond.Broadcast()
@@ -69,7 +100,8 @@ func (self *Queue) WriteTrailer() error {
 	return nil
 }
 
-// After Close() called, all QueueCursor's ReadPacket will return io.EOF.
+// Close ends the queue: once the buffered packets are read, every
+// cursor's ReadPacket returns io.EOF.
 func (self *Queue) Close() (err error) {
 	self.lock.Lock()
 
@@ -80,25 +112,37 @@ func (self *Queue) Close() (err error) {
 	return
 }
 
-// Put packet into buffer, old packets will be discared.
+func (self *Queue) isKey(pkt av.Packet) bool {
+	return self.videoidx != -1 && int(pkt.Idx) == self.videoidx && pkt.IsKeyFrame
+}
+
+// WritePacket appends a packet; the oldest GOP is discarded when the
+// buffer is full.
 func (self *Queue) WritePacket(pkt av.Packet) (err error) {
 	self.lock.Lock()
 
 	self.buf.Push(pkt)
-	if pkt.Idx == int8(self.videoidx) && pkt.IsKeyFrame {
+	if self.isKey(pkt) {
 		self.curgopcount++
 	}
 
-	for self.curgopcount >= self.maxgopcount && self.buf.Count > 1 {
-		pkt := self.buf.Pop()
-		if pkt.Idx == int8(self.videoidx) && pkt.IsKeyFrame {
+	// Drop whole GOPs beyond maxgopcount so the buffer starts at a key
+	// frame.
+	for self.buf.Count > 1 && self.curgopcount > self.maxgopcount {
+		if self.isKey(self.buf.Pop()) {
 			self.curgopcount--
 		}
-		if self.curgopcount < self.maxgopcount {
-			break
+		for self.buf.Count > 1 && !self.isKey(self.buf.Get(self.buf.Head)) {
+			self.buf.Pop()
 		}
 	}
-	//println("shrink", self.curgopcount, self.maxgopcount, self.buf.Head, self.buf.Tail, "count", self.buf.Count, "size", self.buf.Size)
+	// A GOP longer than maxpkts is trimmed one packet at a time, so
+	// readers inside it keep going; new readers wait for a key frame.
+	for self.buf.Count > self.maxpkts {
+		if self.isKey(self.buf.Pop()) {
+			self.curgopcount--
+		}
+	}
 
 	self.cond.Broadcast()
 
@@ -106,41 +150,55 @@ func (self *Queue) WritePacket(pkt av.Packet) (err error) {
 	return
 }
 
+// newestKey returns the position of the newest buffered key frame.
+func (self *Queue) newestKey() (pktque.BufPos, bool) {
+	buf := self.buf
+	for i := buf.Tail - 1; buf.IsValidPos(i); i-- {
+		if self.isKey(buf.Get(i)) {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+// QueueCursor reads a Queue without consuming it. Its position is fixed
+// when it is created. One goroutine reads a cursor; Close may be called
+// from any goroutine.
 type QueueCursor struct {
-	que    *Queue
-	pos    pktque.BufPos
-	gotpos bool
-	init   func(buf *pktque.Buf, videoidx int) pktque.BufPos
+	que     *Queue
+	pos     pktque.BufPos
+	waitKey bool // skip packets up to the next video key frame
+	gen     int  // codec generation the cursor has seen
+	closed  bool // guarded by que.lock
 }
 
-func (self *Queue) newCursor() *QueueCursor {
-	return &QueueCursor{
-		que: self,
-	}
+func (self *Queue) newCursor(init func(q *Queue) (pktque.BufPos, bool)) *QueueCursor {
+	c := &QueueCursor{que: self}
+	self.lock.RLock()
+	c.gen = self.gen
+	c.pos, c.waitKey = init(self)
+	self.lock.RUnlock()
+	return c
 }
 
-// Create cursor position at latest packet.
+// Latest creates a cursor at the next packet to be written.
 func (self *Queue) Latest() *QueueCursor {
-	cursor := self.newCursor()
-	cursor.init = func(buf *pktque.Buf, videoidx int) pktque.BufPos {
-		return buf.Tail
-	}
-	return cursor
+	return self.newCursor(func(q *Queue) (pktque.BufPos, bool) {
+		return q.buf.Tail, false
+	})
 }
 
-// Create cursor position at oldest buffered packet.
+// Oldest creates a cursor at the oldest buffered packet.
 func (self *Queue) Oldest() *QueueCursor {
-	cursor := self.newCursor()
-	cursor.init = func(buf *pktque.Buf, videoidx int) pktque.BufPos {
-		return buf.Head
-	}
-	return cursor
+	return self.newCursor(func(q *Queue) (pktque.BufPos, bool) {
+		return q.buf.Head, false
+	})
 }
 
-// Create cursor position at specific time in buffered packets.
+// DelayedTime creates a cursor about dur before the newest packet.
 func (self *Queue) DelayedTime(dur time.Duration) *QueueCursor {
-	cursor := self.newCursor()
-	cursor.init = func(buf *pktque.Buf, videoidx int) pktque.BufPos {
+	return self.newCursor(func(q *Queue) (pktque.BufPos, bool) {
+		buf := q.buf
 		i := buf.Tail - 1
 		if buf.IsValidPos(i) {
 			end := buf.Get(i)
@@ -151,35 +209,47 @@ func (self *Queue) DelayedTime(dur time.Duration) *QueueCursor {
 				i--
 			}
 		}
-		return i
-	}
-	return cursor
+		return i + 1, false
+	})
 }
 
-// Create cursor position at specific delayed GOP count in buffered packets.
+// DelayedGopCount creates a cursor at the n-th newest key frame, or the
+// oldest one buffered. DelayedGopCount(1) starts at the newest key frame,
+// so a new viewer gets a picture at once; DelayedGopCount(0) waits for the
+// next key frame. If no key frame is buffered the cursor waits for the
+// next one. Streams without video start at the newest packet.
 func (self *Queue) DelayedGopCount(n int) *QueueCursor {
-	cursor := self.newCursor()
-	cursor.init = func(buf *pktque.Buf, videoidx int) pktque.BufPos {
-		i := buf.Tail - 1
-		if videoidx != -1 {
-			for gop := 0; buf.IsValidPos(i) && gop < n; i-- {
-				pkt := buf.Get(i)
-				if pkt.Idx == int8(self.videoidx) && pkt.IsKeyFrame {
-					gop++
-				}
+	return self.newCursor(func(q *Queue) (pktque.BufPos, bool) {
+		buf := q.buf
+		if q.streams == nil {
+			// Codecs unknown yet: wait for a key frame if there is video.
+			return buf.Tail, true
+		}
+		if q.videoidx == -1 {
+			return buf.Tail, false
+		}
+		var found pktque.BufPos
+		gops := 0
+		for i := buf.Tail - 1; buf.IsValidPos(i) && gops < n; i-- {
+			if q.isKey(buf.Get(i)) {
+				found = i
+				gops++
 			}
 		}
-		return i
-	}
-	return cursor
+		if gops == 0 {
+			return buf.Tail, true
+		}
+		return found, false
+	})
 }
 
+// Streams waits for the codecs and returns them.
 func (self *QueueCursor) Streams() (streams []av.CodecData, err error) {
 	self.que.cond.L.Lock()
-	for self.que.streams == nil && !self.que.closed {
+	for self.que.streams == nil && !self.que.closed && !self.closed {
 		self.que.cond.Wait()
 	}
-	if self.que.streams != nil {
+	if self.que.streams != nil && !self.closed {
 		streams = self.que.streams
 	} else {
 		err = io.EOF
@@ -188,31 +258,58 @@ func (self *QueueCursor) Streams() (streams []av.CodecData, err error) {
 	return
 }
 
-// ReadPacket will not consume packets in Queue, it's just a cursor.
+// Close makes this cursor's pending and later ReadPacket calls return
+// io.EOF. It is safe to call from any goroutine and more than once.
+func (self *QueueCursor) Close() error {
+	self.que.lock.Lock()
+	self.closed = true
+	self.que.cond.Broadcast()
+	self.que.lock.Unlock()
+	return nil
+}
+
+// ReadPacket returns the next packet, waiting for it if needed. A reader
+// that falls behind the buffer jumps to the newest key frame (or waits for
+// the next one), so it never gets a GOP without its key frame. After the
+// codecs change (WriteHeader) it also resumes at a key frame; Streams
+// returns the new codecs.
 func (self *QueueCursor) ReadPacket() (pkt av.Packet, err error) {
-	self.que.cond.L.Lock()
-	buf := self.que.buf
-	if !self.gotpos {
-		self.pos = self.init(buf, self.que.videoidx)
-		self.gotpos = true
-	}
+	q := self.que
+	q.cond.L.Lock()
+	defer q.cond.L.Unlock()
+	buf := q.buf
 	for {
+		if self.closed {
+			return av.Packet{}, io.EOF
+		}
+		if self.gen != q.gen {
+			self.gen = q.gen
+			self.waitKey = q.videoidx != -1
+		}
 		if self.pos.LT(buf.Head) {
-			self.pos = buf.Head
+			if key, ok := q.newestKey(); ok {
+				self.pos = key
+			} else {
+				self.pos = buf.Tail
+				self.waitKey = q.videoidx != -1
+			}
 		} else if self.pos.GT(buf.Tail) {
 			self.pos = buf.Tail
 		}
 		if buf.IsValidPos(self.pos) {
 			pkt = buf.Get(self.pos)
 			self.pos++
-			break
+			if self.waitKey && q.videoidx != -1 {
+				if !q.isKey(pkt) {
+					continue
+				}
+			}
+			self.waitKey = false
+			return pkt, nil
 		}
-		if self.que.closed {
-			err = io.EOF
-			break
+		if q.closed {
+			return av.Packet{}, io.EOF
 		}
-		self.que.cond.Wait()
+		q.cond.Wait()
 	}
-	self.que.cond.L.Unlock()
-	return
 }
