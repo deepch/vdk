@@ -20,6 +20,7 @@ package whep
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/deepch/vdk/av"
@@ -142,7 +143,37 @@ func (m *Muxer) Answer(ctx context.Context, codecs []av.CodecData, offer string)
 	if errors.Is(err, webrtcv4.ErrNoTracks) {
 		err = ErrNoTracks
 	}
-	return answer, err
+	return inactiveUnused(answer), err
+}
+
+// inactiveUnused marks the answer's media sections that carry no track
+// (no a=msid) as inactive. pion answers an offered recvonly section it has
+// no track for with sendonly, so a player would wait for media that never
+// comes, e.g. audio from a camera without a WHEP codec. Nothing is sent on
+// these sections either way.
+func inactiveUnused(sdp string) string {
+	if sdp == "" {
+		return sdp
+	}
+	eol := "\r\n"
+	if !strings.Contains(sdp, eol) {
+		eol = "\n"
+	}
+	sections := strings.Split(sdp, eol+"m=")
+	for i := 1; i < len(sections); i++ {
+		sec := sections[i]
+		if strings.HasPrefix(sec, "application") || strings.Contains(sec, eol+"a=msid:") {
+			continue
+		}
+		lines := strings.Split(sec, eol)
+		for j, l := range lines {
+			if l == "a=sendonly" || l == "a=sendrecv" {
+				lines[j] = "a=inactive"
+			}
+		}
+		sections[i] = strings.Join(lines, eol)
+	}
+	return strings.Join(sections, eol+"m=")
 }
 
 // WritePacket sends one packet. It returns an error only when the viewer

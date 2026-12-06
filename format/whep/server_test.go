@@ -285,6 +285,42 @@ func TestDeleteAfterPeerClosed(t *testing.T) {
 	}
 }
 
+// Audio the stream cannot send is answered inactive, so the player does not
+// wait for it.
+func TestUnusedSectionInactive(t *testing.T) {
+	aac, _ := aacparser.NewCodecDataFromMPEG4AudioConfig(aacparser.MPEG4AudioConfig{
+		ObjectType: aacparser.AOT_AAC_LC, SampleRateIndex: 4, ChannelConfig: 2,
+	})
+	q := pubsub.NewQueue()
+	q.WriteHeader([]av.CodecData{h264Codec(), aac})
+	srv := &Server{Options: lanOptions, Open: func(string) (av.DemuxCloser, error) { return q.Latest(), nil }}
+	defer srv.Close()
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	v, offer := newViewer(t)
+	res := post(t, ts.URL+"/cam", "", offer)
+	answer, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("POST: %d", res.StatusCode)
+	}
+	video, audio, ok := strings.Cut(string(answer), "\r\nm=audio")
+	if !ok || !strings.Contains(video, "a=sendonly") || !strings.Contains(audio, "a=inactive") || strings.Contains(audio, "a=sendonly") {
+		t.Fatalf("answer:\n%s", answer)
+	}
+	if err := v.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: string(answer)}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInactiveUnused(t *testing.T) {
+	in := "v=0\r\nm=video 9 X 96\r\na=msid:vdk video\r\na=sendonly\r\nm=audio 9 X 8\r\na=sendonly\r\nm=application 9 X\r\na=sendrecv\r\n"
+	want := "v=0\r\nm=video 9 X 96\r\na=msid:vdk video\r\na=sendonly\r\nm=audio 9 X 8\r\na=inactive\r\nm=application 9 X\r\na=sendrecv\r\n"
+	if got := inactiveUnused(in); got != want {
+		t.Fatalf("got %q", got)
+	}
+}
+
 func TestRequests(t *testing.T) {
 	srv := &Server{Options: lanOptions, Open: func(string) (av.DemuxCloser, error) { return nil, ErrNotFound }}
 	ts := httptest.NewServer(srv)
