@@ -262,8 +262,10 @@ func TestBlockingReload(t *testing.T) {
 	for _, p := range pkts {
 		m.WritePacket(p)
 	}
+	// Usually answered with part 0.0; on a slow machine the request may
+	// arrive after all packets, when the window has moved on.
 	r := <-first
-	if r.code != 200 || !strings.Contains(r.body, "part/0.0.m4s") {
+	if r.code != 200 || !strings.Contains(r.body, "#EXT-X-PART:") {
 		t.Errorf("first playlist: %d\n%s", r.code, r.body)
 	}
 	r = <-block
