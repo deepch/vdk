@@ -25,8 +25,37 @@ func (self OpusCodecData) ChannelLayout() av.ChannelLayout {
 	return self.ChannelLayout_
 }
 
+// PacketDuration reads the Opus TOC byte (RFC 6716, section 3.1): frame
+// size from the configuration, frame count from the code. Empty or
+// malformed packets count as 20 ms.
 func (self OpusCodecData) PacketDuration(data []byte) (time.Duration, error) {
-	return time.Duration(20) * time.Millisecond, nil
+	if len(data) == 0 {
+		return 20 * time.Millisecond, nil
+	}
+	config := data[0] >> 3
+	var frame time.Duration
+	switch {
+	case config < 12: // SILK: 10, 20, 40, 60 ms
+		frame = [...]time.Duration{10, 20, 40, 60}[config%4] * time.Millisecond
+	case config < 16: // Hybrid: 10, 20 ms
+		frame = [...]time.Duration{10, 20}[config%2] * time.Millisecond
+	default: // CELT: 2.5, 5, 10, 20 ms
+		frame = [...]time.Duration{2500, 5000, 10000, 20000}[config%4] * time.Microsecond
+	}
+	frames := 1
+	switch data[0] & 3 {
+	case 1, 2:
+		frames = 2
+	case 3:
+		if len(data) < 2 {
+			return 20 * time.Millisecond, nil
+		}
+		frames = int(data[1] & 0x3f)
+	}
+	if d := frame * time.Duration(frames); d > 0 && d <= 120*time.Millisecond {
+		return d, nil
+	}
+	return 20 * time.Millisecond, nil
 }
 
 func (self OpusCodecData) SampleFormat() av.SampleFormat {

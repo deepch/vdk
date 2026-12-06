@@ -377,7 +377,7 @@ func FillPSI(h []byte, tableid uint8, tableext uint16, datalen int) (n int) {
 
 func TimeToPCR(tm time.Duration) (pcr uint64) {
 	// base(33)+resverd(6)+ext(9)
-	ts := uint64(tm * PCR_HZ / time.Second)
+	ts := uint64(durationToTicks(tm, PCR_HZ))
 	base := ts / 300
 	ext := ts % 300
 	pcr = base<<15 | 0x3f<<9 | ext
@@ -388,12 +388,12 @@ func PCRToTime(pcr uint64) (tm time.Duration) {
 	base := pcr >> 15
 	ext := pcr & 0x1ff
 	ts := base*300 + ext
-	tm = time.Duration(ts) * time.Second / time.Duration(PCR_HZ)
+	tm = ticksToDuration(int64(ts), PCR_HZ)
 	return
 }
 
 func TimeToTs(tm time.Duration) (v uint64) {
-	ts := uint64(tm * PTS_HZ / time.Second)
+	ts := uint64(durationToTicks(tm, PTS_HZ))
 	// 0010	PTS 32..30 1	PTS 29..15 1 PTS 14..00 1
 	v = ((ts>>30)&0x7)<<33 | ((ts>>15)&0x7fff)<<17 | (ts&0x7fff)<<1 | 0x100010001
 	return
@@ -402,8 +402,19 @@ func TimeToTs(tm time.Duration) (v uint64) {
 func TsToTime(v uint64) (tm time.Duration) {
 	// 0010	PTS 32..30 1	PTS 29..15 1 PTS 14..00 1
 	ts := (((v >> 33) & 0x7) << 30) | (((v >> 17) & 0x7fff) << 15) | ((v >> 1) & 0x7fff)
-	tm = time.Duration(ts) * time.Second / time.Duration(PTS_HZ)
+	tm = ticksToDuration(int64(ts), PTS_HZ)
 	return
+}
+
+// durationToTicks converts without overflowing int64: tm*27MHz overflows
+// after 341 s of stream time (#75).
+func durationToTicks(tm time.Duration, hz int64) int64 {
+	sec, rem := int64(tm/time.Second), int64(tm%time.Second)
+	return sec*hz + rem*hz/int64(time.Second)
+}
+
+func ticksToDuration(ticks, hz int64) time.Duration {
+	return time.Duration(ticks/hz)*time.Second + time.Duration(ticks%hz*int64(time.Second)/hz)
 }
 
 const (
