@@ -194,7 +194,8 @@ func sessionString(id uint32) string {
 const hashAlphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
 // sofiaHash is the password digest of DVR-IP logins: MD5 folded into
-// 8 alphanumeric characters.
+// 8 alphanumeric characters. The device firmware defines it; it is not
+// used to store passwords.
 func sofiaHash(password string) string {
 	digest := md5.Sum([]byte(password))
 	hash := make([]byte, 0, len(digest)/2)
