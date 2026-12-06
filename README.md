@@ -1,5 +1,211 @@
-#VDK
+# vdk
 
-Base Pack thx nareix created JOY4
+Pure-Go building blocks for video streaming servers: RTSP and RTMP
+clients, MP4, fMP4, MPEG-TS, FLV and MKV containers, a WebRTC muxer, H.264,
+H.265, AAC and Opus parsers, and a GOP-aware fan-out queue. No cgo is
+needed except for the optional ffmpeg bindings.
 
-A set of libraries for building streaming services.
+vdk started as a fork of [JOY4](https://github.com/nareix/joy4) by
+nareix and powers [RTSPtoWebRTC](https://github.com/deepch/RTSPtoWebRTC),
+[RTSPtoWeb](https://github.com/deepch/RTSPtoWeb) and
+[RTSPtoWSMP4f](https://github.com/deepch/RTSPtoWSMP4f).
+
+```bash
+go get github.com/deepch/vdk@latest
+```
+
+Go 1.25 or newer.
+
+## Contents
+
+- [How it fits together](#how-it-fits-together)
+- [Examples](#examples)
+- [Packages](#packages)
+- [Architecture in depth](docs/architecture.md)
+
+## How it fits together
+
+Everything is built around three types from package `av`: `CodecData`
+describes a track, `Packet` carries one compressed frame, and
+`Demuxer`/`Muxer` read and write packets. Any demuxer can feed any muxer.
+
+```mermaid
+flowchart TB
+    subgraph in["Demuxers (sources)"]
+        direction LR
+        rtsp["format/rtsp<br/>RTSP client"]
+        rtmp["format/rtmp"]
+        mp4r["format/mp4"]
+        tsr["format/ts"]
+        flvr["format/flv"]
+        rtsp ~~~ rtmp ~~~ mp4r ~~~ tsr ~~~ flvr
+    end
+
+    pkt(("av.Packet<br/>+ []av.CodecData"))
+
+    subgraph mid["In between (optional)"]
+        direction LR
+        pubsub["av/pubsub<br/>fan-out, GOP cache"]
+        pktque["av/pktque<br/>filters, timeline"]
+        transcode["av/transcode<br/>(cgo/ffmpeg)"]
+        pubsub ~~~ pktque ~~~ transcode
+    end
+
+    subgraph out["Muxers (sinks)"]
+        direction LR
+        webrtc["format/webrtcv4<br/>browser"]
+        mp4w["format/mp4<br/>file"]
+        fmp4["format/fmp4<br/>MSE, LL-HLS"]
+        tsw["format/ts<br/>HLS segments"]
+        rtmpw["format/rtmp<br/>publish"]
+        webrtc ~~~ mp4w ~~~ fmp4 ~~~ tsw ~~~ rtmpw
+    end
+
+    in --> pkt --> mid --> out
+```
+
+## Examples
+
+The programs in [`example/`](example) run as is against any camera.
+
+| Example | What it shows |
+|---|---|
+| [`rtsp-info`](example/rtsp-info/main.go) | dial, read tracks, measure frame rate, GOP and bitrate |
+| [`rtsp-to-mp4`](example/rtsp-to-mp4/main.go) | record to a file, start at a key frame, map track indexes |
+| [`rtsp-to-webrtc`](example/rtsp-to-webrtc/main.go) | one camera to many browsers: RTSP → `pubsub` → `webrtcv4` |
+
+```bash
+go run ./example/rtsp-info rtsp://127.0.0.1:8554/cam
+#   ready in 600µs
+#   track 0: H264 1280x720
+#   track 0: 250 packets, 25.0/s, 2657 kbit/s, 5 key frames (GOP ~50)
+```
+
+### Read an RTSP camera
+
+```go
+c, err := rtsp.DialTimeout("rtsp://user:pass@192.168.1.10/stream", 5*time.Second)
+if err != nil {
+	return err
+}
+defer c.Close()
+c.RtspTimeout = 10 * time.Second
+
+streams, err := c.Streams() // OPTIONS, DESCRIBE, SETUP, PLAY; waits for SPS/PPS
+if err != nil {
+	return err
+}
+for {
+	pkt, err := c.ReadPacket() // one whole frame: H.264/H.265 access unit in AVCC
+	if err != nil {
+		return err
+	}
+	fmt.Println(streams[pkt.Idx].Type(), pkt.Time, pkt.IsKeyFrame, len(pkt.Data))
+}
+```
+
+The client asks for RTP over the RTSP connection and switches to RTP over
+UDP by itself when the server answers `461 Unsupported Transport`. For
+`rtsps://`, `DialTLSTimeout` takes a `*tls.Config` (for example
+`InsecureSkipVerify` for a self-signed camera).
+
+### Copy anything to anything
+
+```go
+format.RegisterAll() // mp4, ts, flv, rtmp, rtsp, aac handlers
+
+src, _ := avutil.Open("rtsp://192.168.1.10/stream")
+dst, _ := avutil.Create("out.ts")
+avutil.CopyFile(dst, src) // WriteHeader, packets until EOF, WriteTrailer
+```
+
+### Serve one camera to many browsers
+
+```go
+queue := pubsub.NewQueue()
+queue.SetMaxGopCount(1)  // keep the newest GOP for instant start
+queue.WriteHeader(codecs)
+go func() { // the only reader of the camera
+	for {
+		pkt, err := camera.ReadPacket()
+		if err != nil {
+			return
+		}
+		queue.WritePacket(pkt)
+	}
+}()
+
+// for each browser offer:
+m := webrtcv4.NewMuxer(webrtcv4.Options{})
+answer, err := m.Answer(ctx, codecs, offerSDP)
+// send the answer to the browser, then:
+<-m.Connected()
+cursor := queue.Oldest() // starts at the cached key frame
+for {
+	pkt, err := cursor.ReadPacket()
+	if err != nil || m.WritePacket(pkt) != nil {
+		break
+	}
+}
+```
+
+The complete program with its HTML page is
+[`example/rtsp-to-webrtc`](example/rtsp-to-webrtc/main.go).
+
+## Packages
+
+```
+vdk
+├── av/             core types: CodecData, Packet, Demuxer, Muxer
+│   ├── avutil/     open/create by URL or extension, CopyFile, CopyPackets
+│   ├── pubsub/     one writer, many readers; GOP-aligned buffer
+│   ├── pktque/     packet filters: wait key frame, fix time, A/V sync
+│   ├── transcode/  audio transcoding pipeline (needs cgo/ffmpeg)
+│   └── avconv/     ffmpeg-like command line helper
+├── codec/          codec data and bitstream parsers
+│   ├── h264parser/ SPS/PPS, AVCC/Annex B, NAL units
+│   ├── h265parser/ VPS/SPS/PPS, HVCC, NAL units
+│   ├── aacparser/  AudioSpecificConfig, ADTS
+│   ├── opusparser/ TOC, packet duration
+│   └── mjpeg/
+├── format/         containers and protocols
+│   ├── rtsp/       RTSP client (TCP, UDP, RTSPS, MPEG-TS over RTP)
+│   ├── webrtcv4/   WebRTC muxer on pion/webrtc v4
+│   ├── mp4/ fmp4/  MP4 files; fragmented MP4 for MSE and LL-HLS
+│   ├── ts/         MPEG-TS mux and demux (push or pull)
+│   ├── flv/ rtmp/  FLV, RTMP client and server
+│   ├── mkv/ aac/   Matroska demuxer, raw ADTS
+│   └── ...         legacy and special-purpose, see below
+├── cgo/ffmpeg/     optional ffmpeg decoders and encoders (cgo)
+└── utils/bits/     bit readers, big-endian helpers
+```
+
+| Package | Status | Use it for |
+|---|---|---|
+| `av`, `av/avutil` | stable | the interfaces every package implements |
+| `av/pubsub` | stable | fan-out of one live source to many consumers |
+| `av/pktque` | stable | key-frame gating, timestamp fixing, A/V sync filters |
+| `codec/h264parser`, `h265parser`, `aacparser`, `opusparser` | stable | building `CodecData`, splitting NAL units |
+| `format/rtsp` | **recommended RTSP client** | whole access units, H.264/H.265/AAC/G.711/Opus/MPEG-TS, TCP, UDP, RTSPS |
+| `format/webrtcv4` | **recommended WebRTC muxer** | browsers, pion/webrtc v4, H.264/H.265/Opus/G.711 |
+| `format/mp4` | stable | MP4 files (H.264, AAC) |
+| `format/fmp4` | stable | fragmented MP4: MSE players, LL-HLS parts |
+| `format/ts` | stable | MPEG-TS files, HLS segments, TS demuxing |
+| `format/flv`, `format/rtmp` | stable | RTMP ingest and publish |
+| `format/mkv`, `format/aac` | stable | Matroska input, raw ADTS AAC |
+| `format/rtspv2` | legacy | channel-based RTSP client used by older projects; replay and proxy modes |
+| `format/webrtcv3` | legacy | pion v3 muxer; depends on `pion/dtls/v2`, which has unfixed advisories. Move to `webrtcv4` |
+| `format/webrtc` | legacy | first WebRTC muxer |
+| `format/mp4f`, `format/mp4m`, `format/mse`, `format/nvr`, `format/raw`, `format/dvrip` | special-purpose | fMP4 writers used by RTSPtoWeb, MSE over HTTP, NVR storage, raw dumps, DVRIP (Xiongmai) cameras |
+| `cgo/ffmpeg`, `av/transcode` | optional | decoding and audio transcoding; needs ffmpeg headers and cgo |
+
+## Documentation
+
+[docs/architecture.md](docs/architecture.md) covers the core types, the
+time model, the RTSP client internals (RTP depacketizing, the TCP/UDP
+switch, MPEG-TS), the GOP queue, the WebRTC muxer and the concurrency
+rules, with diagrams. API reference: [pkg.go.dev](https://pkg.go.dev/github.com/deepch/vdk).
+
+## License
+
+MIT. Based on [JOY4](https://github.com/nareix/joy4) by nareix.
