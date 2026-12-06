@@ -9,7 +9,7 @@ require (
 	github.com/pion/rtcp v1.2.20
 	github.com/pion/rtp v1.10.6
 	github.com/pion/webrtc/v2 v2.2.26
-	github.com/pion/webrtc/v3 v3.3.6
+	github.com/pion/webrtc/v4 v4.2.29
 	github.com/pion/webrtc/v4 v4.2.29
 	github.com/shirou/gopsutil/v3 v3.24.5
 )
