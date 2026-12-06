@@ -55,7 +55,7 @@ func Video(t testing.TB) (av.CodecData, []av.Packet) {
 	return cd, pkts
 }
 
-// VideoH265 is Video for the H.265 clip.
+// VideoH265 returns the H.265 clip: 10 frames, the first a key frame.
 func VideoH265(t testing.TB) (av.CodecData, []av.Packet) {
 	t.Helper()
 	cd, pkts, err := splitVideo(rawH265, true)
