@@ -121,7 +121,7 @@ func run(ctx context.Context, url string, ln net.Listener) error {
 type flushWriter struct{ w http.ResponseWriter }
 
 func (f flushWriter) Write(b []byte) (int, error) { return f.w.Write(b) }
-func (f flushWriter) Flush() error               { return http.NewResponseController(f.w).Flush() }
+func (f flushWriter) Flush() error                { return http.NewResponseController(f.w).Flush() }
 
 func serveFLV(w http.ResponseWriter, r *http.Request, queue *pubsub.Queue) {
 	cursor := queue.Oldest() // the cached GOP: a picture at once
