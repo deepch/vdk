@@ -164,6 +164,9 @@ func marshalRequest(session, seq uint32, msgID uint16, v interface{}) ([]byte, e
 	if err != nil {
 		return nil, err
 	}
+	if len(body) > maxBodySize-len(jsonTerminator) {
+		return nil, ErrBodyTooLarge
+	}
 	b := make([]byte, headerSize, headerSize+len(body)+len(jsonTerminator))
 	header{
 		Session:  session,
