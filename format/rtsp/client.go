@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/md5"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -95,20 +96,54 @@ type Response struct {
 	Block []byte
 }
 
+// DialTimeout connects to an rtsp:// or rtsps:// URL. For rtsps the
+// server certificate is verified; use DialTLSTimeout for other settings.
 func DialTimeout(uri string, timeout time.Duration) (self *Client, err error) {
+	return DialTLSTimeout(uri, timeout, nil)
+}
+
+// DialTLSTimeout is DialTimeout with the TLS settings for rtsps:// URLs,
+// e.g. InsecureSkipVerify for a camera with a self-signed certificate.
+// A nil config verifies the certificate against the URL host.
+func DialTLSTimeout(uri string, timeout time.Duration, config *tls.Config) (self *Client, err error) {
 	var URL *url.URL
 	if URL, err = url.Parse(uri); err != nil {
 		return
 	}
+	secure := URL.Scheme == "rtsps"
 
 	if _, _, err := net.SplitHostPort(URL.Host); err != nil {
-		URL.Host = URL.Host + ":554"
+		if secure {
+			URL.Host = URL.Host + ":322"
+		} else {
+			URL.Host = URL.Host + ":554"
+		}
 	}
 
 	dailer := net.Dialer{Timeout: timeout}
 	var conn net.Conn
 	if conn, err = dailer.Dial("tcp", URL.Host); err != nil {
 		return
+	}
+	if secure {
+		if config == nil {
+			config = &tls.Config{}
+		} else {
+			config = config.Clone()
+		}
+		if config.ServerName == "" {
+			config.ServerName = URL.Hostname()
+		}
+		tc := tls.Client(conn, config)
+		if timeout > 0 {
+			tc.SetDeadline(time.Now().Add(timeout))
+		}
+		if err = tc.Handshake(); err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("rtsps: %w", err)
+		}
+		tc.SetDeadline(time.Time{})
+		conn = tc
 	}
 
 	u2 := *URL
