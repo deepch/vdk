@@ -50,10 +50,16 @@ type Client struct {
 
 	SkipErrRtpBlock bool
 
-	RtspTimeout          time.Duration
-	RtpTimeout           time.Duration
-	RtpKeepAliveTimeout  time.Duration
-	rtpKeepaliveTimer    time.Time
+	RtspTimeout         time.Duration
+	RtpTimeout          time.Duration
+	RtpKeepAliveTimeout time.Duration
+	rtpKeepaliveTimer   time.Time
+
+	// TransportUDP asks for RTP over UDP from the start. Without it the
+	// client asks for RTP over the RTSP connection and switches to UDP
+	// when the server answers 461 Unsupported Transport.
+	TransportUDP         bool
+	udp                  *udpTransport
 	rtpKeepaliveEnterCnt int
 
 	stage int
@@ -196,10 +202,14 @@ func (self *Client) Streams() (streams []av.CodecData, err error) {
 }
 
 func (self *Client) SendRtpKeepalive() (err error) {
-	if self.RtpKeepAliveTimeout > 0 {
+	period := self.RtpKeepAliveTimeout
+	if period <= 0 && self.udp != nil {
+		period = udpKeepAlive
+	}
+	if period > 0 {
 		if self.rtpKeepaliveTimer.IsZero() {
 			self.rtpKeepaliveTimer = time.Now()
-		} else if time.Now().Sub(self.rtpKeepaliveTimer) > self.RtpKeepAliveTimeout {
+		} else if time.Now().Sub(self.rtpKeepaliveTimer) > period {
 			self.rtpKeepaliveTimer = time.Now()
 			if self.DebugRtsp {
 				fmt.Println("rtp: keep alive")
@@ -220,7 +230,7 @@ func (self *Client) SendRtpKeepalive() (err error) {
 }
 
 func (self *Client) WriteRequest(req Request) (err error) {
-	self.conn.Timeout = self.RtspTimeout
+	self.setTimeout()
 	self.cseq++
 
 	buf := &bytes.Buffer{}
@@ -256,6 +266,14 @@ func (self *Client) WriteRequest(req Request) (err error) {
 	}
 
 	return
+}
+
+// setTimeout applies RtspTimeout. It writes only on a change: over UDP
+// another goroutine reads the connection.
+func (self *Client) setTimeout() {
+	if self.conn.Timeout != self.RtspTimeout {
+		self.conn.Timeout = self.RtspTimeout
+	}
 }
 
 func (self *Client) parseBlockHeader(h []byte) (length int, no int, valid bool) {
@@ -570,7 +588,7 @@ func (self *Client) poll() (res Response, err error) {
 	var rtsp []byte
 	var headers []byte
 
-	self.conn.Timeout = self.RtspTimeout
+	self.setTimeout()
 	for {
 		if block, rtsp, err = self.findRTSP(); err != nil {
 			return
@@ -666,21 +684,76 @@ func (self *Client) Setup(idx []int) (err error) {
 		} else {
 			uri = self.requestUri + "/" + control
 		}
-		req := Request{Method: "SETUP", Uri: uri}
-		req.Header = append(req.Header, fmt.Sprintf("Transport: RTP/AVP/TCP;unicast;interleaved=%d-%d", si*2, si*2+1))
-		if self.session != "" {
-			req.Header = append(req.Header, "Session: "+self.session)
+		err = self.setupStream(si, uri)
+		if errors.Is(err, errTransportUnsupported) && i == 0 && self.udp == nil {
+			// The server wants RTP over UDP (issue RTSPtoWebRTC#195).
+			if err = self.useUDP(); err != nil {
+				return
+			}
+			err = self.setupStream(si, uri)
 		}
-		if err = self.WriteRequest(req); err != nil {
-			return
-		}
-		if _, err = self.ReadResponse(); err != nil {
+		if err != nil {
 			return
 		}
 	}
 
 	if self.stage == stageDescribeDone {
 		self.stage = stageSetupDone
+	}
+	return
+}
+
+// useUDP switches the session to RTP over UDP.
+func (self *Client) useUDP() error {
+	host, _, err := net.SplitHostPort(self.conn.RemoteAddr().String())
+	if err != nil {
+		return err
+	}
+	self.udp = newUDPTransport(net.ParseIP(host))
+	return nil
+}
+
+// setupStream sends SETUP for stream si over TCP or UDP.
+func (self *Client) setupStream(si int, uri string) (err error) {
+	if self.TransportUDP && self.udp == nil {
+		if err = self.useUDP(); err != nil {
+			return
+		}
+	}
+	req := Request{Method: "SETUP", Uri: uri}
+	var rtp, rtcp *net.UDPConn
+	if self.udp != nil {
+		if rtp, rtcp, err = self.udp.listenPair(); err != nil {
+			return
+		}
+		port := rtp.LocalAddr().(*net.UDPAddr).Port
+		req.Header = append(req.Header, fmt.Sprintf("Transport: RTP/AVP;unicast;client_port=%d-%d", port, port+1))
+	} else {
+		req.Header = append(req.Header, fmt.Sprintf("Transport: RTP/AVP/TCP;unicast;interleaved=%d-%d", si*2, si*2+1))
+	}
+	if self.session != "" {
+		req.Header = append(req.Header, "Session: "+self.session)
+	}
+	if err = self.WriteRequest(req); err != nil {
+		return
+	}
+	res, err := self.ReadResponse()
+	if err != nil {
+		return
+	}
+	switch {
+	case res.StatusCode == 461:
+		return errTransportUnsupported
+	case res.StatusCode >= 300:
+		return fmt.Errorf("rtsp: SETUP %s: status %d", uri, res.StatusCode)
+	}
+	if self.udp != nil {
+		transport := res.Headers.Get("Transport")
+		if ip := sourceIP(transport); ip != nil {
+			self.udp.server = ip
+		}
+		serverRTP, serverRTCP := serverPorts(transport)
+		self.udp.start(si, rtp, rtcp, serverRTP, serverRTCP)
 	}
 	return
 }
@@ -1237,6 +1310,10 @@ func (self *Client) Play() (err error) {
 	if err = self.WriteRequest(req); err != nil {
 		return
 	}
+	if self.udp != nil {
+		// Media comes over UDP; the RTSP answers are read aside.
+		go self.drainRTSP()
+	}
 	if self.allCodecDataReady() {
 		self.stage = stageCodecDataDone
 	} else {
@@ -1258,7 +1335,11 @@ func (self *Client) Teardown() (err error) {
 }
 
 func (self *Client) Close() (err error) {
-	return self.conn.Conn.Close()
+	err = self.conn.Conn.Close()
+	if self.udp != nil {
+		self.udp.close()
+	}
+	return
 }
 
 func (self *Client) handleBlock(block []byte) (pkt av.Packet, ok bool, err error) {
@@ -1326,6 +1407,26 @@ func (self *Client) readPacket() (pkt av.Packet, err error) {
 			if pkt, ok = self.popPacket(i); ok {
 				return
 			}
+		}
+
+		if self.udp != nil {
+			var p udpPacket
+			if p, err = self.udp.next(self.RtspTimeout); err != nil {
+				return
+			}
+			stream := self.streams[p.stream]
+			if !stream.validRTP(p.data) {
+				continue
+			}
+			if herr := stream.handleRtpPacket(p.data); herr != nil && !self.SkipErrRtpBlock {
+				err = herr
+				return
+			}
+			var ok bool
+			if pkt, ok = self.popPacket(p.stream); ok {
+				return
+			}
+			continue
 		}
 
 		var res Response

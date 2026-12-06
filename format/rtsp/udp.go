@@ -1,0 +1,194 @@
+package rtsp
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// RTP over UDP (RFC 2326, section 12.39), used when the server refuses
+// RTP over the RTSP connection with 461 Unsupported Transport, or when
+// Client.TransportUDP is set.
+
+// errTransportUnsupported is the server's 461 answer to a SETUP.
+var errTransportUnsupported = errors.New("rtsp: 461 Unsupported Transport")
+
+// udpPacket is one RTP datagram of a stream.
+type udpPacket struct {
+	stream int
+	data   []byte
+}
+
+// udpTransport owns the RTP/RTCP sockets of every stream. It is shared by
+// the copies HandleCodecDataChange makes of a Client.
+type udpTransport struct {
+	server  net.IP // packets from other hosts are dropped
+	packets chan udpPacket
+	errc    chan error // the RTSP connection failed
+	done    chan struct{}
+	once    sync.Once
+	wg      sync.WaitGroup
+	conns   []*net.UDPConn
+}
+
+func newUDPTransport(server net.IP) *udpTransport {
+	return &udpTransport{
+		server:  server,
+		packets: make(chan udpPacket, 1024),
+		errc:    make(chan error, 1),
+		done:    make(chan struct{}),
+	}
+}
+
+// listenPair opens an RTP port (even) and the RTCP port above it.
+func (t *udpTransport) listenPair() (rtp, rtcp *net.UDPConn, err error) {
+	for i := 0; i < 32; i++ {
+		if rtp, err = net.ListenUDP("udp", &net.UDPAddr{}); err != nil {
+			return nil, nil, err
+		}
+		port := rtp.LocalAddr().(*net.UDPAddr).Port
+		if port%2 == 0 && port < 65535 {
+			if rtcp, err = net.ListenUDP("udp", &net.UDPAddr{Port: port + 1}); err == nil {
+				t.conns = append(t.conns, rtp, rtcp)
+				return rtp, rtcp, nil
+			}
+		}
+		rtp.Close()
+	}
+	return nil, nil, fmt.Errorf("rtsp: no free UDP port pair: %w", err)
+}
+
+// start reads RTP of stream i from rtp and drops RTCP. serverRTP and
+// serverRTCP, when known, get one packet each so that a NAT in front of
+// the client opens (as ffmpeg does).
+func (t *udpTransport) start(i int, rtp, rtcp *net.UDPConn, serverRTP, serverRTCP int) {
+	rtp.SetReadBuffer(4 << 20)
+	if serverRTP > 0 {
+		hdr := make([]byte, 12)
+		hdr[0] = 0x80
+		rtp.WriteToUDP(hdr, &net.UDPAddr{IP: t.server, Port: serverRTP})
+	}
+	if serverRTCP > 0 {
+		rr := []byte{0x80, 201, 0, 1, 0, 0, 0, 0} // empty receiver report
+		rtcp.WriteToUDP(rr, &net.UDPAddr{IP: t.server, Port: serverRTCP})
+	}
+	t.wg.Add(2)
+	go t.read(i, rtp, true)
+	go t.read(i, rtcp, false)
+}
+
+func (t *udpTransport) read(i int, c *net.UDPConn, isRTP bool) {
+	defer t.wg.Done()
+	buf := make([]byte, 65536)
+	for {
+		n, from, err := c.ReadFromUDP(buf)
+		if err != nil {
+			return // closed
+		}
+		if !isRTP || !from.IP.Equal(t.server) {
+			continue
+		}
+		select {
+		case t.packets <- udpPacket{stream: i, data: append([]byte(nil), buf[:n]...)}:
+		case <-t.done:
+			return
+		}
+	}
+}
+
+// fail reports that the RTSP connection broke.
+func (t *udpTransport) fail(err error) {
+	select {
+	case t.errc <- err:
+	default:
+	}
+}
+
+func (t *udpTransport) close() {
+	t.once.Do(func() {
+		close(t.done)
+		for _, c := range t.conns {
+			c.Close()
+		}
+	})
+	t.wg.Wait()
+}
+
+// next waits for an RTP packet. timeout 0 waits forever.
+func (t *udpTransport) next(timeout time.Duration) (udpPacket, error) {
+	var expired <-chan time.Time
+	if timeout > 0 {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		expired = timer.C
+	}
+	select {
+	case p := <-t.packets:
+		return p, nil
+	case err := <-t.errc:
+		return udpPacket{}, err
+	case <-expired:
+		return udpPacket{}, fmt.Errorf("rtsp: no RTP over UDP for %v", timeout)
+	case <-t.done:
+		return udpPacket{}, net.ErrClosed
+	}
+}
+
+// serverPorts reads server_port=a-b from a SETUP answer's Transport.
+func serverPorts(transport string) (rtp, rtcp int) {
+	for _, f := range strings.Split(transport, ";") {
+		v, ok := strings.CutPrefix(strings.TrimSpace(f), "server_port=")
+		if !ok {
+			continue
+		}
+		a, b, _ := strings.Cut(v, "-")
+		rtp, _ = strconv.Atoi(a)
+		rtcp, _ = strconv.Atoi(b)
+		if rtcp == 0 && rtp > 0 {
+			rtcp = rtp + 1
+		}
+	}
+	return
+}
+
+// sourceIP reads source=addr from a SETUP answer's Transport: the host
+// that sends the RTP, when it is not the RTSP server.
+func sourceIP(transport string) net.IP {
+	for _, f := range strings.Split(transport, ";") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(f), "source="); ok {
+			return net.ParseIP(v)
+		}
+	}
+	return nil
+}
+
+// validRTP is the check parseBlockHeader does for interleaved packets.
+func (self *Stream) validRTP(p []byte) bool {
+	return len(p) >= 12 && p[0]&0xc0 == 0x80 && int(p[1]&0x7f) == self.Sdp.PayloadType
+}
+
+// drainRTSP reads the RTSP answers (keep-alives, PLAY) while the media
+// comes over UDP, and reports when the connection breaks. Read timeouts
+// are normal here: the connection is idle between keep-alives.
+func (self *Client) drainRTSP() {
+	for {
+		_, err := self.poll()
+		if err == nil {
+			continue
+		}
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			continue
+		}
+		self.udp.fail(fmt.Errorf("rtsp: connection: %w", err))
+		return
+	}
+}
+
+// udpKeepAlive is the keep-alive period over UDP when none is set: the
+// RTSP connection carries no media, so the session would time out.
+const udpKeepAlive = 25 * time.Second
