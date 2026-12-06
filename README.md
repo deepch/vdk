@@ -196,7 +196,7 @@ vdk
 | `format/fmp4` | stable | fragmented MP4 (H.264, H.265, AAC, Opus): MSE players, HLS, LL-HLS parts |
 | `format/hls` | stable | live HLS / LL-HLS from any packet source, as an `http.Handler` |
 | `format/ts` | stable | MPEG-TS files, TS demuxing |
-| `format/flv`, `format/rtmp` | stable | RTMP ingest and publish |
+| `format/flv`, `format/rtmp` | stable | RTMP ingest and publish; `rtmps://`; H.265 as Enhanced RTMP (`hvc1`), as YouTube and ffmpeg expect |
 | `format/mkv`, `format/aac` | stable | Matroska input, raw ADTS AAC |
 | `format/rtspv2` | legacy | channel-based RTSP client used by older projects; replay and proxy modes |
 | `format/webrtcv3` | legacy | pion v3 muxer; depends on `pion/dtls/v2`, which has unfixed advisories. Move to `webrtcv4` |

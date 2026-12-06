@@ -6,12 +6,14 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"fmt"
 	"io"
 	"net"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/deepch/vdk/av"
@@ -23,12 +25,18 @@ import (
 
 var Debug bool
 
+// ParseURL parses an rtmp:// or rtmps:// URL and adds the default port
+// (1935, or 443 for rtmps).
 func ParseURL(uri string) (u *url.URL, err error) {
 	if u, err = url.Parse(uri); err != nil {
 		return
 	}
 	if _, _, serr := net.SplitHostPort(u.Host); serr != nil {
-		u.Host += ":1935"
+		if u.Scheme == "rtmps" {
+			u.Host += ":443"
+		} else {
+			u.Host += ":1935"
+		}
 	}
 	return
 }
@@ -45,7 +53,13 @@ func DialTimeout(uri string, timeout time.Duration) (conn *Conn, err error) {
 
 	dailer := net.Dialer{Timeout: timeout}
 	var netconn net.Conn
-	if netconn, err = dailer.Dial("tcp", u.Host); err != nil {
+	if u.Scheme == "rtmps" {
+		// TLS, e.g. rtmps://a.rtmps.youtube.com/live2 or Facebook Live
+		td := tls.Dialer{NetDialer: &dailer, Config: &tls.Config{ServerName: u.Hostname()}}
+		if netconn, err = td.Dial("tcp", u.Host); err != nil {
+			return
+		}
+	} else if netconn, err = dailer.Dial("tcp", u.Host); err != nil {
 		return
 	}
 
@@ -175,19 +189,19 @@ type Conn struct {
 
 type txrxcount struct {
 	io.ReadWriter
-	txbytes uint64
-	rxbytes uint64
+	txbytes atomic.Uint64
+	rxbytes atomic.Uint64
 }
 
 func (self *txrxcount) Read(p []byte) (int, error) {
 	n, err := self.ReadWriter.Read(p)
-	self.rxbytes += uint64(n)
+	self.rxbytes.Add(uint64(n))
 	return n, err
 }
 
 func (self *txrxcount) Write(p []byte) (int, error) {
 	n, err := self.ReadWriter.Write(p)
-	self.txbytes += uint64(n)
+	self.txbytes.Add(uint64(n))
 	return n, err
 }
 
@@ -198,9 +212,10 @@ func NewConn(netconn net.Conn) *Conn {
 	conn.readcsmap = make(map[uint32]*chunkStream)
 	conn.readMaxChunkSize = 128
 	conn.writeMaxChunkSize = 128
-	conn.bufr = bufio.NewReaderSize(netconn, pio.RecommendBufioSize)
-	conn.bufw = bufio.NewWriterSize(netconn, pio.RecommendBufioSize)
+	// all traffic goes through the counter, for TxBytes and RxBytes
 	conn.txrxcount = &txrxcount{ReadWriter: netconn}
+	conn.bufr = bufio.NewReaderSize(conn.txrxcount, pio.RecommendBufioSize)
+	conn.bufw = bufio.NewWriterSize(conn.txrxcount, pio.RecommendBufioSize)
 	conn.writebuf = make([]byte, 4096)
 	conn.readbuf = make([]byte, 4096)
 	conn.chunkHeaderBuf = make([]byte, 265)
@@ -249,12 +264,16 @@ func (self *Conn) NetConn() net.Conn {
 	return self.netconn
 }
 
+// TxBytes returns the bytes sent so far. It is safe to call from any
+// goroutine.
 func (self *Conn) TxBytes() uint64 {
-	return self.txrxcount.txbytes
+	return self.txrxcount.txbytes.Load()
 }
 
+// RxBytes returns the bytes received so far. It is safe to call from any
+// goroutine.
 func (self *Conn) RxBytes() uint64 {
-	return self.txrxcount.rxbytes
+	return self.txrxcount.rxbytes.Load()
 }
 
 func (self *Conn) Close() (err error) {
@@ -594,6 +613,8 @@ func (self *Conn) writeConnect(path string) (err error) {
 			"audioCodecs":   4071,
 			"videoCodecs":   252,
 			"videoFunction": 1,
+			// Enhanced RTMP: the FourCC codecs this client can send
+			"fourCcList": flvio.AMFArray{"hvc1"},
 		},
 	); err != nil {
 		return
@@ -841,7 +862,8 @@ func (self *Conn) WritePacket(pkt av.Packet) (err error) {
 	if err = self.writeAVTag(tag, int32(timestamp)); err != nil {
 		return
 	}
-	return
+	// Live: send every packet now instead of when 64 KB have collected.
+	return self.flushWrite()
 }
 
 func (self *Conn) WriteTrailer() (err error) {

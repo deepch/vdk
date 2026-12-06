@@ -59,8 +59,38 @@ const (
 	FRAME_INTER = 2
 
 	VIDEO_H264 = 7
+	// VIDEO_H265 is the non-standard codec id some Chinese CDNs use for
+	// H.265. Standard players and services (YouTube, ffmpeg, OBS) expect
+	// Enhanced RTMP instead: Tag.FourCC = FourCCHEVC.
 	VIDEO_H265 = 12
 )
+
+// Enhanced RTMP (https://github.com/veovera/enhanced-rtmp): the video tag
+// names its codec by FourCC and carries a packet type.
+const (
+	PKTTYPE_SEQUENCE_START  = 0
+	PKTTYPE_CODED_FRAMES    = 1 // with composition time
+	PKTTYPE_SEQUENCE_END    = 2
+	PKTTYPE_CODED_FRAMES_X  = 3 // composition time 0, omitted
+	exVideoHeaderFlag       = 0x80
+	exVideoFrameTypeMask    = 0x70
+	exVideoPacketTypeMask   = 0x0f
+	exVideoHeaderMaxLength  = 1 + 4 + 3
+	exVideoUnknownAVCPacket = 0xff
+)
+
+// FourCC codes of Enhanced RTMP video codecs.
+var (
+	FourCCHEVC = [4]byte{'h', 'v', 'c', '1'}
+	FourCCAV1  = [4]byte{'a', 'v', '0', '1'}
+	FourCCVP9  = [4]byte{'v', 'p', '0', '9'}
+)
+
+// FourCCNumber returns the FourCC as the number Enhanced RTMP puts into
+// onMetaData videocodecid.
+func FourCCNumber(f [4]byte) uint32 {
+	return uint32(f[0])<<24 | uint32(f[1])<<16 | uint32(f[2])<<8 | uint32(f[3])
+}
 
 type Tag struct {
 	Type uint8
@@ -149,6 +179,11 @@ type Tag struct {
 	*/
 	AVCPacketType uint8
 
+	// FourCC is set for an Enhanced RTMP video tag (zero for legacy
+	// tags). AVCPacketType keeps the legacy meaning: AVC_SEQHDR for a
+	// sequence start, AVC_NALU for coded frames, AVC_EOS for the end.
+	FourCC [4]byte
+
 	CompositionTime int32
 
 	Data []byte
@@ -212,6 +247,9 @@ func (self *Tag) videoParseHeader(b []byte) (n int, err error) {
 		return
 	}
 	flags := b[n]
+	if flags&exVideoHeaderFlag != 0 {
+		return self.exVideoParseHeader(b)
+	}
 	self.FrameType = flags >> 4
 	self.CodecID = flags & 0xf
 	n++
@@ -231,7 +269,70 @@ func (self *Tag) videoParseHeader(b []byte) (n int, err error) {
 	return
 }
 
+// exVideoParseHeader parses an Enhanced RTMP video tag header.
+func (self *Tag) exVideoParseHeader(b []byte) (n int, err error) {
+	if len(b) < 5 {
+		err = fmt.Errorf("videodata: enhanced header invalid")
+		return
+	}
+	flags := b[0]
+	self.FrameType = (flags & exVideoFrameTypeMask) >> 4
+	copy(self.FourCC[:], b[1:5])
+	n = 5
+	if self.FourCC == FourCCHEVC {
+		self.CodecID = VIDEO_H265
+	}
+	switch flags & exVideoPacketTypeMask {
+	case PKTTYPE_SEQUENCE_START:
+		self.AVCPacketType = AVC_SEQHDR
+	case PKTTYPE_CODED_FRAMES:
+		self.AVCPacketType = AVC_NALU
+		if self.FourCC == FourCCHEVC {
+			if len(b) < n+3 {
+				err = fmt.Errorf("videodata: enhanced header invalid")
+				return
+			}
+			self.CompositionTime = pio.I24BE(b[n:])
+			n += 3
+		}
+	case PKTTYPE_CODED_FRAMES_X:
+		self.AVCPacketType = AVC_NALU
+	case PKTTYPE_SEQUENCE_END:
+		self.AVCPacketType = AVC_EOS
+	default:
+		// metadata, multitrack and others: not decoded
+		self.AVCPacketType = exVideoUnknownAVCPacket
+	}
+	return
+}
+
+// exVideoFillHeader writes an Enhanced RTMP video tag header.
+func (self Tag) exVideoFillHeader(b []byte) (n int) {
+	pt := uint8(PKTTYPE_CODED_FRAMES)
+	switch self.AVCPacketType {
+	case AVC_SEQHDR:
+		pt = PKTTYPE_SEQUENCE_START
+	case AVC_EOS:
+		pt = PKTTYPE_SEQUENCE_END
+	case AVC_NALU:
+		if self.CompositionTime == 0 {
+			pt = PKTTYPE_CODED_FRAMES_X
+		}
+	}
+	b[0] = exVideoHeaderFlag | (self.FrameType<<4)&exVideoFrameTypeMask | pt
+	copy(b[1:5], self.FourCC[:])
+	n = 5
+	if pt == PKTTYPE_CODED_FRAMES {
+		pio.PutI24BE(b[n:], self.CompositionTime)
+		n += 3
+	}
+	return
+}
+
 func (self Tag) videoFillHeader(b []byte) (n int) {
+	if self.FourCC != [4]byte{} {
+		return self.exVideoFillHeader(b)
+	}
 	flags := self.FrameType<<4 | self.CodecID
 	b[n] = flags
 	n++

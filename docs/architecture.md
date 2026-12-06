@@ -381,6 +381,33 @@ m.Close()
 - One video track and at most one audio track; codecs as in
   `format/fmp4`. Timestamps start at the first key frame.
 
+## format/rtmp and format/flv: publishing
+
+`rtmp.Dial` connects to an RTMP server (`rtmp://`, or `rtmps://` over
+TLS, port 443 by default); `WriteHeader` and `WritePacket` publish, as
+for any muxer. The same FLV tags go into files with `flv.NewMuxer`.
+
+```mermaid
+flowchart LR
+    pkt["av.Packet<br/>Annex B or length-prefixed"] --> lp["length-prefixed NAL units"]
+    lp --> tag{"codec"}
+    tag -- "H.264" --> avc["legacy video tag<br/>codec id 7"]
+    tag -- "H.265" --> ex["Enhanced RTMP tag<br/>FourCC hvc1"]
+    tag -- "AAC" --> aac["audio tag"]
+    avc & ex & aac --> chunk["RTMP chunks / FLV file"]
+```
+
+- H.265 uses [Enhanced RTMP](https://github.com/veovera/enhanced-rtmp):
+  the video tag header has the `0x80` flag, a packet type and the FourCC
+  `hvc1`; `onMetaData` carries the FourCC as `videocodecid`, and the
+  `connect` command lists `hvc1` in `fourCcList`. This is what YouTube,
+  ffmpeg 6.1+ and OBS 30+ use. `flv.LegacyHEVC = true` switches back to
+  the non-standard codec id 12 for servers that only know that.
+- The demuxer reads both forms, and skips the empty sequence headers
+  ffmpeg writes before the real ones.
+- Video frames may be Annex B (as the RTSP client delivers H.265); they
+  are converted to length-prefixed NAL units.
+
 ## format/webrtcv4: the WebRTC muxer
 
 One `Muxer` is one browser peer, built on
