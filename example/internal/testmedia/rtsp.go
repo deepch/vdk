@@ -147,7 +147,13 @@ func (s *rtspServer) stream(c net.Conn, mu *sync.Mutex, done chan struct{}) {
 	} else {
 		pkts = Interleave(s.video, s.audio)
 	}
-	clipLen := time.Duration(len(s.video)) * FrameDuration
+	// A loop lasts until the end of its longest track, in whole frames,
+	// so time never goes back on any track.
+	var end time.Duration
+	for _, p := range pkts {
+		end = max(end, p.Time+p.Duration)
+	}
+	clipLen := (end + FrameDuration - 1) / FrameDuration * FrameDuration
 	var seq [2]uint16
 	start := time.Now()
 	send := func(ch byte, payload []byte, pt byte, ts uint32, marker bool) error {
