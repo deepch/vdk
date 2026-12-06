@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -23,12 +24,18 @@ import (
 
 var Debug bool
 
+// ParseURL parses an rtmp:// or rtmps:// URL and adds the default port
+// (1935, or 443 for rtmps).
 func ParseURL(uri string) (u *url.URL, err error) {
 	if u, err = url.Parse(uri); err != nil {
 		return
 	}
 	if _, _, serr := net.SplitHostPort(u.Host); serr != nil {
-		u.Host += ":1935"
+		if u.Scheme == "rtmps" {
+			u.Host += ":443"
+		} else {
+			u.Host += ":1935"
+		}
 	}
 	return
 }
@@ -45,7 +52,13 @@ func DialTimeout(uri string, timeout time.Duration) (conn *Conn, err error) {
 
 	dailer := net.Dialer{Timeout: timeout}
 	var netconn net.Conn
-	if netconn, err = dailer.Dial("tcp", u.Host); err != nil {
+	if u.Scheme == "rtmps" {
+		// TLS, e.g. rtmps://a.rtmps.youtube.com/live2 or Facebook Live
+		td := tls.Dialer{NetDialer: &dailer, Config: &tls.Config{ServerName: u.Hostname()}}
+		if netconn, err = td.Dial("tcp", u.Host); err != nil {
+			return
+		}
+	} else if netconn, err = dailer.Dial("tcp", u.Host); err != nil {
 		return
 	}
 
@@ -594,6 +607,8 @@ func (self *Conn) writeConnect(path string) (err error) {
 			"audioCodecs":   4071,
 			"videoCodecs":   252,
 			"videoFunction": 1,
+			// Enhanced RTMP: the FourCC codecs this client can send
+			"fourCcList": flvio.AMFArray{"hvc1"},
 		},
 	); err != nil {
 		return

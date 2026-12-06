@@ -30,7 +30,11 @@ func NewMetadataByStreams(streams []av.CodecData) (metadata flvio.AMFMap, err er
 			case av.H264:
 				metadata["videocodecid"] = flvio.VIDEO_H264
 			case av.H265:
-				metadata["videocodecid"] = flvio.VIDEO_H265
+				if LegacyHEVC {
+					metadata["videocodecid"] = flvio.VIDEO_H265
+				} else {
+					metadata["videocodecid"] = flvio.FourCCNumber(flvio.FourCCHEVC)
+				}
 
 			default:
 				err = fmt.Errorf("flv: metadata: unsupported video codecType=%v", stream.Type())
@@ -89,9 +93,17 @@ func (self *Prober) PushTag(tag flvio.Tag, timestamp int32) (err error) {
 	case flvio.TAG_VIDEO:
 		switch tag.AVCPacketType {
 		case flvio.AVC_SEQHDR:
-			if !self.GotVideo {
+			if !self.GotVideo && len(tag.Data) > 0 {
 				var stream av.CodecData
-				if stream, err = h264parser.NewCodecDataFromAVCDecoderConfRecord(tag.Data); err != nil {
+				if tag.FourCC == flvio.FourCCHEVC || tag.CodecID == flvio.VIDEO_H265 {
+					if stream, err = h265parser.NewCodecDataFromAVCDecoderConfRecord(tag.Data); err != nil {
+						err = fmt.Errorf("flv: h265 seqhdr invalid")
+						return
+					}
+				} else if tag.FourCC != [4]byte{} {
+					err = fmt.Errorf("flv: unsupported video codec %q", tag.FourCC[:])
+					return
+				} else if stream, err = h264parser.NewCodecDataFromAVCDecoderConfRecord(tag.Data); err != nil {
 					if stream, err = h265parser.NewCodecDataFromAVCDecoderConfRecord(tag.Data); err != nil {
 						err = fmt.Errorf("flv: h264 seqhdr invalid")
 						return
@@ -111,7 +123,9 @@ func (self *Prober) PushTag(tag flvio.Tag, timestamp int32) (err error) {
 		case flvio.SOUND_AAC:
 			switch tag.AACPacketType {
 			case flvio.AAC_SEQHDR:
-				if !self.GotAudio {
+				// ffmpeg writes an empty sequence header before the real
+				// one when the AAC config comes from a bitstream filter.
+				if !self.GotAudio && len(tag.Data) >= 2 {
 					var stream aacparser.CodecData
 					if stream, err = aacparser.NewCodecDataFromMPEG4AudioConfigBytes(tag.Data); err != nil {
 						err = fmt.Errorf("flv: aac seqhdr invalid")
@@ -214,6 +228,19 @@ func (self *Prober) PopPacket() av.Packet {
 	return pkt
 }
 
+// LegacyHEVC makes the muxers write H.265 with the non-standard codec id
+// 12 instead of Enhanced RTMP (FourCC hvc1). Only for servers that do not
+// understand Enhanced RTMP.
+var LegacyHEVC = false
+
+// hevcTag marks an H.265 tag as Enhanced RTMP unless LegacyHEVC is set.
+func hevcTag(tag flvio.Tag) flvio.Tag {
+	if !LegacyHEVC {
+		tag.FourCC = flvio.FourCCHEVC
+	}
+	return tag
+}
+
 func CodecDataToTag(stream av.CodecData) (_tag flvio.Tag, ok bool, err error) {
 	switch stream.Type() {
 	case av.H264:
@@ -229,13 +256,13 @@ func CodecDataToTag(stream av.CodecData) (_tag flvio.Tag, ok bool, err error) {
 		_tag = tag
 	case av.H265:
 		h265c := stream.(h265parser.CodecData)
-		tag := flvio.Tag{
+		tag := hevcTag(flvio.Tag{
 			Type:          flvio.TAG_VIDEO,
 			AVCPacketType: flvio.AVC_SEQHDR,
 			CodecID:       flvio.VIDEO_H265,
 			Data:          h265c.AVCDecoderConfRecordBytes(),
 			FrameType:     flvio.FRAME_KEY,
-		}
+		})
 		ok = true
 		_tag = tag
 	case av.NELLYMOSER:
@@ -272,7 +299,31 @@ func CodecDataToTag(stream av.CodecData) (_tag flvio.Tag, ok bool, err error) {
 	return
 }
 
+// lengthPrefixed returns H.264/H.265 frames as FLV carries them: NAL
+// units with 4-byte lengths. Annex B input (start codes, as RTSP clients
+// often deliver H.265) is converted.
+func lengthPrefixed(data []byte) []byte {
+	nalus, typ := h264parser.SplitNALUs(data)
+	if typ != h264parser.NALU_ANNEXB {
+		return data
+	}
+	n := 0
+	for _, nalu := range nalus {
+		n += 4 + len(nalu)
+	}
+	out := make([]byte, 0, n)
+	for _, nalu := range nalus {
+		out = append(out, byte(len(nalu)>>24), byte(len(nalu)>>16), byte(len(nalu)>>8), byte(len(nalu)))
+		out = append(out, nalu...)
+	}
+	return out
+}
+
 func PacketToTag(pkt av.Packet, stream av.CodecData) (tag flvio.Tag, timestamp int32) {
+	switch stream.Type() {
+	case av.H264, av.H265:
+		pkt.Data = lengthPrefixed(pkt.Data)
+	}
 	switch stream.Type() {
 	case av.H264:
 		tag = flvio.Tag{
@@ -288,13 +339,13 @@ func PacketToTag(pkt av.Packet, stream av.CodecData) (tag flvio.Tag, timestamp i
 			tag.FrameType = flvio.FRAME_INTER
 		}
 	case av.H265:
-		tag = flvio.Tag{
+		tag = hevcTag(flvio.Tag{
 			Type:            flvio.TAG_VIDEO,
 			AVCPacketType:   flvio.AVC_NALU,
 			CodecID:         flvio.VIDEO_H265,
 			Data:            pkt.Data,
 			CompositionTime: flvio.TimeToTs(pkt.CompositionTime),
-		}
+		})
 		if pkt.IsKeyFrame {
 			tag.FrameType = flvio.FRAME_KEY
 		} else {
