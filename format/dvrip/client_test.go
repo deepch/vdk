@@ -12,14 +12,16 @@ import (
 
 // device is a fake DVR-IP camera. It answers login and claim with the
 // given Ret codes, then sends media in chunks of chunk bytes and records
-// every request it receives afterwards.
+// every request it receives afterwards. With closeAfterMedia it closes
+// the connection after the media instead.
 type device struct {
-	t        *testing.T
-	ln       net.Listener
-	loginRet int
-	media    []byte
-	chunk    int
-	reqs     chan message
+	t               *testing.T
+	ln              net.Listener
+	loginRet        int
+	media           []byte
+	chunk           int
+	closeAfterMedia bool
+	reqs            chan message
 }
 
 func newDevice(t *testing.T, media []byte) *device {
@@ -86,6 +88,9 @@ func (d *device) serve() {
 		if i == 3 {
 			d.reply(conn, msgKeepAlive+1, map[string]interface{}{"Ret": 100})
 		}
+	}
+	if d.closeAfterMedia {
+		return
 	}
 	for {
 		m, err := readMessage(conn, nil)

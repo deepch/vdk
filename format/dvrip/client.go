@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/deepch/vdk/av"
@@ -34,7 +35,10 @@ const (
 	maxSkippedMessages = 100
 )
 
-var ErrNoVideo = errors.New("dvrip: no supported video stream")
+var (
+	ErrNoVideo     = errors.New("dvrip: no supported video stream")
+	errInterrupted = errors.New("dvrip: interrupted")
+)
 
 // Options configure a Client. The zero value is ready to use.
 type Options struct {
@@ -76,6 +80,8 @@ type Client struct {
 	demux   demuxer
 	probed  bool
 	pending []av.Packet
+
+	interrupted atomic.Bool // set when a context bound to the client is done
 
 	closeOnce sync.Once
 	closeErr  error
@@ -136,7 +142,7 @@ func NewClient(ctx context.Context, conn net.Conn, uri string, opts Options) (*C
 	c.frames = newFrameReader(mediaReader{c})
 
 	// Abort a blocked handshake when ctx is done.
-	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Unix(1, 0)) })
+	stop := c.interruptOn(ctx)
 	err = c.handshake()
 	if !stop() {
 		return nil, ctx.Err()
@@ -195,6 +201,18 @@ func (c *Client) setURL(u *url.URL) error {
 		c.channel = ch
 	}
 	return nil
+}
+
+// interruptOn fails blocked and later reads and writes once ctx is done.
+// The flag is checked after each deadline is set, so a deadline set
+// concurrently cannot undo the interrupt. An interrupted client may have
+// stopped mid-message and must be closed. stop reports false if ctx was
+// already done.
+func (c *Client) interruptOn(ctx context.Context) (stop func() bool) {
+	return context.AfterFunc(ctx, func() {
+		c.interrupted.Store(true)
+		c.conn.SetDeadline(time.Unix(1, 0))
+	})
 }
 
 // Close closes the connection. It is safe to call more than once.
@@ -299,6 +317,9 @@ func (c *Client) recv() (message, error) {
 	if err := c.conn.SetReadDeadline(time.Now().Add(c.opts.Timeout)); err != nil {
 		return message{}, err
 	}
+	if c.interrupted.Load() {
+		return message{}, errInterrupted
+	}
 	m, err := readMessage(c.br, c.buf)
 	if cap(m.Body) > cap(c.buf) {
 		c.buf = m.Body[:0]
@@ -313,6 +334,9 @@ func (c *Client) send(msgID uint16, v interface{}) error {
 	}
 	if err = c.conn.SetWriteDeadline(time.Now().Add(c.opts.Timeout)); err != nil {
 		return err
+	}
+	if c.interrupted.Load() {
+		return errInterrupted
 	}
 	if _, err = c.conn.Write(b); err != nil {
 		return err
