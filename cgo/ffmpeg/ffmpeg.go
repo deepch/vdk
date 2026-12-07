@@ -5,8 +5,8 @@
 // registers them for av/avutil and av/transcode.
 //
 // The package is optional: the rest of vdk is pure Go and never imports
-// it. It needs cgo, pkg-config and the FFmpeg development packages, from
-// FFmpeg 4.0 or newer:
+// it. It needs cgo, pkg-config and the development packages of FFmpeg
+// 4.0 or newer:
 //
 //	apt install pkg-config libavcodec-dev libavutil-dev libswresample-dev
 //	brew install pkg-config ffmpeg
