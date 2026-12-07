@@ -74,7 +74,7 @@ const (
 )
 
 func dvripMessage(msgID uint16, body []byte) []byte {
-	b := make([]byte, 20, 20+len(body))
+	b := make([]byte, 20)
 	b[0] = 0xff
 	binary.LittleEndian.PutUint32(b[4:], 0x1b)
 	binary.LittleEndian.PutUint16(b[14:], msgID)
