@@ -42,7 +42,8 @@ flowchart TB
         flvr["format/flv"]
         mkvr["format/mkv"]
         dvrip["format/dvrip<br/>DVRIP cameras"]
-        rtsp ~~~ rtmp ~~~ mp4r ~~~ tsr ~~~ flvr ~~~ mkvr ~~~ dvrip
+        whip["format/whip<br/>WHIP ingest (OBS)"]
+        rtsp ~~~ rtmp ~~~ mp4r ~~~ tsr ~~~ flvr ~~~ mkvr ~~~ dvrip ~~~ whip
     end
 
     pkt(("av.Packet<br/>+ []av.CodecData"))
@@ -222,6 +223,7 @@ vdk
 ├── format/         containers and protocols
 │   ├── rtsp/       RTSP client (TCP, UDP, RTSPS, MPEG-TS over RTP)
 │   ├── webrtcv4/   WebRTC muxer on pion/webrtc v4
+│   ├── whip/       WHIP ingest server: OBS or a browser publishes, av.Packet out
 │   ├── mp4/ fmp4/  MP4 files; fragmented MP4 for MSE and LL-HLS
 │   ├── hls/        live HLS and LL-HLS server: fMP4 segments, parts, blocking reload
 │   ├── ts/         MPEG-TS mux and demux (push or pull)
@@ -243,6 +245,7 @@ vdk
 | `codec/h264parser`, `h265parser`, `aacparser`, `opusparser` | stable | building `CodecData`, splitting NAL units |
 | `format/rtsp` | **recommended RTSP client** | whole access units, H.264/H.265/AAC/G.711/Opus/MPEG-TS, TCP, UDP, RTSPS |
 | `format/webrtcv4` | **recommended WebRTC muxer** | browsers, pion/webrtc v4, H.264/H.265/Opus/G.711 |
+| `format/whip` | new | WHIP ingest (RFC 9725) as an `http.Handler`: OBS, browsers or gstreamer publish H.264 with Opus/G.711; each session is an `av.Demuxer` |
 | `format/mp4` | stable | MP4 files (H.264, AAC) |
 | `format/fmp4` | stable | fragmented MP4 (H.264, H.265, AAC, Opus): MSE players, HLS, LL-HLS parts |
 | `format/hls` | stable | live HLS / LL-HLS from any packet source, as an `http.Handler` |
