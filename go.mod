@@ -3,6 +3,7 @@ module github.com/deepch/vdk
 go 1.25.0
 
 require (
+	github.com/datarhei/gosrt v0.11.0
 	github.com/gobwas/ws v1.3.1
 	github.com/google/uuid v1.6.0
 	github.com/pion/interceptor v0.1.53
@@ -16,6 +17,7 @@ require (
 )
 
 require (
+	github.com/benburkert/openpgp v0.0.0-20160410205803-c2471f86866c // indirect
 	github.com/go-ole/go-ole v1.2.6 // indirect
 	github.com/go-task/slim-sprig v0.0.0-20210107165309-348f09dbbbc0 // indirect
 	github.com/gobwas/httphead v0.1.0 // indirect

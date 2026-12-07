@@ -1,7 +1,7 @@
 # vdk — Video Development Kit
 
 vdk (Video Development Kit) is a Go library of pure-Go building blocks for
-video streaming servers: RTSP, RTMP and DVRIP clients, MP4, fMP4, MPEG-TS,
+video streaming servers: RTSP, RTMP, SRT and DVRIP clients, MP4, fMP4, MPEG-TS,
 FLV and Matroska (MKV) containers, a WebRTC muxer, H.264,
 H.265, AAC and Opus parsers, and a GOP-aware fan-out queue. No cgo is
 needed except for the optional ffmpeg bindings.
@@ -43,7 +43,8 @@ flowchart TB
         mkvr["format/mkv"]
         dvrip["format/dvrip<br/>DVRIP cameras"]
         whip["format/whip<br/>WHIP ingest (OBS)"]
-        rtsp ~~~ rtmp ~~~ mp4r ~~~ tsr ~~~ flvr ~~~ mkvr ~~~ dvrip ~~~ whip
+        srt["format/srt<br/>MPEG-TS over SRT"]
+        rtsp ~~~ rtmp ~~~ mp4r ~~~ tsr ~~~ flvr ~~~ mkvr ~~~ dvrip ~~~ whip ~~~ srt
     end
 
     pkt(("av.Packet<br/>+ []av.CodecData"))
@@ -121,7 +122,7 @@ UDP by itself when the server answers `461 Unsupported Transport`. For
 ### Copy anything to anything
 
 ```go
-format.RegisterAll() // mp4, ts, flv, rtmp, rtsp, aac, mkv, webm, dvrip handlers
+format.RegisterAll() // mp4, ts, flv, rtmp, rtsp, aac, mkv, webm, dvrip, srt handlers
 
 src, _ := avutil.Open("rtsp://192.168.1.10/stream")
 dst, _ := avutil.Create("out.ts")
@@ -226,6 +227,7 @@ vdk
 │   ├── webrtcv4/   WebRTC muxer on pion/webrtc v4
 │   ├── whip/       WHIP ingest server: OBS or a browser publishes, av.Packet out
 │   ├── whep/       WHEP server: WebRTC playback over plain HTTP
+│   ├── srt/        SRT client and listener: MPEG-TS over SRT, av.Packet out
 │   ├── mp4/ fmp4/  MP4 files; fragmented MP4 for MSE and LL-HLS
 │   ├── hls/        live HLS and LL-HLS server: fMP4 segments, parts, blocking reload
 │   ├── ts/         MPEG-TS mux and demux (push or pull)
@@ -249,10 +251,11 @@ vdk
 | `format/webrtcv4` | **recommended WebRTC muxer** | browsers, pion/webrtc v4, H.264/H.265/Opus/G.711 |
 | `format/whip` | new | WHIP ingest (RFC 9725) as an `http.Handler`: OBS, browsers or gstreamer publish H.264 with Opus/G.711; each session is an `av.Demuxer` |
 | `format/whep` | new | WHEP playback as an `http.Handler`: POST an SDP offer, 201 with the answer and a `Location`, DELETE to hang up; H.264, G.711, Opus; Bearer token |
+| `format/srt` | new | MPEG-TS over SRT (caller or listener, passphrase, stream id) on [datarhei/gosrt](https://github.com/datarhei/gosrt): H.264, H.265, AAC; rtspv2-style `Dial`, packet queue and signals, or `avutil.Open("srt://...")` |
 | `format/mp4` | stable | MP4 files (H.264, AAC, G.711 A-law/µ-law as `alaw`/`ulaw`) |
 | `format/fmp4` | stable | fragmented MP4 (H.264, H.265, AAC, Opus, G.711): MSE players, HLS, LL-HLS parts; browsers do not play G.711, so `format/hls` leaves it out |
 | `format/hls` | stable | live HLS / LL-HLS from any packet source, as an `http.Handler` |
-| `format/ts` | stable | MPEG-TS files, TS demuxing |
+| `format/ts` | stable | MPEG-TS files, TS demuxing (H.264, H.265, AAC) |
 | `format/flv`, `format/rtmp` | stable | RTMP ingest and publish; `rtmps://`; H.264, H.265 as Enhanced RTMP (`hvc1`, as YouTube and ffmpeg expect), AAC, G.711 A-law/µ-law |
 | `format/mkv` | stable | Matroska read and write: H.264, H.265, AAC, G.711 A-law/µ-law, PCM, Opus; files with Cues and duration, or a live stream to any `io.Writer`; `.webm` read only |
 | `format/dvrip` | stable | DVRIP (Xiongmai) cameras: `dvrip://` URLs, H.264/H.265 and G.711 A-law, `Client.Record` to Matroska |
