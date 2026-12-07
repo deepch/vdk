@@ -258,15 +258,15 @@ vdk
 | `format/webrtcv3` | legacy | pion v3 muxer; depends on `pion/dtls/v2`, which has unfixed advisories. Move to `webrtcv4` |
 | `format/webrtc` | legacy | first WebRTC muxer |
 | `format/mp4f`, `format/mp4m`, `format/mse`, `format/nvr`, `format/raw` | special-purpose | fMP4 writers used by RTSPtoWeb, MSE over HTTP, NVR storage, raw dumps; `mp4f` writes G.711 only after `SetG711(true)` |
-| `cgo/ffmpeg`, `av/transcode` | optional | in-process H.264 decoding to `image.YCbCr`, audio decoding, encoding and resampling (FFmpeg 4.0 to 7.x, libswresample); needs cgo and the FFmpeg development packages, see below |
+| `cgo/ffmpeg`, `av/transcode` | optional | in-process H.264 decoding to `image.YCbCr`, audio decoding, encoding and resampling (FFmpeg 4.0 or newer, libswresample); needs cgo and the FFmpeg development packages, see below |
 
 ### The optional FFmpeg bindings
 
 `cgo/ffmpeg` is the only package that uses cgo. Nothing else in vdk
 imports it, so `go get github.com/deepch/vdk` and building any other
 package never need FFmpeg. A program that imports `cgo/ffmpeg` needs a C
-compiler, pkg-config and the FFmpeg development packages (FFmpeg 4.0 to
-7.x):
+compiler, pkg-config and the FFmpeg development packages (FFmpeg 4.0 or
+newer; CI tests 4.4, 5.1, 6.1, 7.1 and 9.1):
 
 ```sh
 # Debian, Ubuntu

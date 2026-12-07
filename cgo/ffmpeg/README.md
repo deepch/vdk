@@ -17,7 +17,7 @@ The rest of vdk is pure Go and never imports this package.
 ## Requirements
 
 cgo (a C compiler), pkg-config and the development packages of FFmpeg 4.0
-to 7.x: libavcodec, libavutil and libswresample. libavformat,
+or newer: libavcodec, libavutil and libswresample. libavformat,
 libswscale and libavresample (removed in FFmpeg 5) are not used.
 
 ```sh
@@ -50,7 +50,8 @@ exclude all Go files"): leave it out of pure-Go builds.
 
 ## Tests
 
-CI runs the tests with FFmpeg 4.4, 5.1, 6.1 and 7.1:
+CI runs the tests with FFmpeg 4.4, 5.1, 6.1 and 7.1 (Ubuntu and Debian
+packages) and the current Homebrew FFmpeg (9.1 at the time of writing):
 
 ```sh
 go test -race ./cgo/ffmpeg

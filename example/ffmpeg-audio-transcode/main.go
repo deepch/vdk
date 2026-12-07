@@ -7,7 +7,7 @@
 // ReadPacket.
 //
 // It needs cgo, pkg-config, the FFmpeg development libraries (FFmpeg 4.0
-// to 7.x, see cgo/ffmpeg) and the ffmpeg build tag:
+// or newer, see cgo/ffmpeg) and the ffmpeg build tag:
 //
 //	go run -tags ffmpeg ./example/ffmpeg-audio-transcode camera.mkv camera.mp4
 //	go run -tags ffmpeg ./example/ffmpeg-audio-transcode rtsp://cam/stream rtmp://localhost/live/cam

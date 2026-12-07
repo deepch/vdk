@@ -2,7 +2,7 @@
 
 `ffmpeg-decode-jpeg` decodes video in-process with the cgo FFmpeg bindings (cgo/ffmpeg) and saves pictures as JPEG with the Go standard library: one picture every -every of stream time, taken at the next key frame, up to -n pictures. The decoded image.YCbCr can also go to any Go image processing (motion detection, thumbnails, overlays).
 
-It needs cgo, pkg-config, the FFmpeg development libraries (FFmpeg 4.0 to 7.x, see [cgo/ffmpeg](../../cgo/ffmpeg)) and the ffmpeg build tag.
+It needs cgo, pkg-config, the FFmpeg development libraries (FFmpeg 4.0 or newer, see [cgo/ffmpeg](../../cgo/ffmpeg)) and the ffmpeg build tag.
 
 Without those libraries, rtsp-snapshot decodes through the ffmpeg command line.
 

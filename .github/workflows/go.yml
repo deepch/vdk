@@ -64,7 +64,7 @@ jobs:
       - name: Tests of the cgo/ffmpeg examples
         run: go test -race -tags ffmpeg ./example/ffmpeg-decode-jpeg ./example/ffmpeg-audio-transcode
 
-  # The newest FFmpeg, from Homebrew.
+  # The newest FFmpeg, from Homebrew (9.1 in December 2026).
   ffmpeg-macos:
     runs-on: macos-latest
     steps:

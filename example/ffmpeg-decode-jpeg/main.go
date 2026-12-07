@@ -7,7 +7,7 @@
 // image processing (motion detection, thumbnails, overlays).
 //
 // It needs cgo, pkg-config, the FFmpeg development libraries (FFmpeg 4.0
-// to 7.x, see cgo/ffmpeg) and the ffmpeg build tag:
+// or newer, see cgo/ffmpeg) and the ffmpeg build tag:
 //
 //	go run -tags ffmpeg ./example/ffmpeg-decode-jpeg -every 10s -n 6 -o thumb-%02d.jpg clip.mp4
 //

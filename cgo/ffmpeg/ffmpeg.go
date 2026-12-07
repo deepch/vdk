@@ -6,7 +6,7 @@
 //
 // The package is optional: the rest of vdk is pure Go and never imports
 // it. It needs cgo, pkg-config and the FFmpeg development packages, from
-// FFmpeg 4.0 to 7.x:
+// FFmpeg 4.0 or newer:
 //
 //	apt install pkg-config libavcodec-dev libavutil-dev libswresample-dev
 //	brew install pkg-config ffmpeg
