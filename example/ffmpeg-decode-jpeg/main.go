@@ -2,13 +2,12 @@
 
 // Command ffmpeg-decode-jpeg decodes video in-process with the cgo FFmpeg
 // bindings (cgo/ffmpeg) and saves pictures as JPEG with the Go standard
-// library: one picture every -every of stream time, starting at a key
+// library: one picture every -every of stream time, taken at the next key
 // frame, up to -n pictures. The decoded image.YCbCr can also go to any Go
 // image processing (motion detection, thumbnails, overlays).
 //
-// It needs cgo, the FFmpeg development libraries that cgo/ffmpeg targets
-// (they include libavresample, which FFmpeg removed in version 5) and the
-// ffmpeg build tag:
+// It needs cgo, pkg-config, the FFmpeg development libraries (FFmpeg 4.0
+// to 7.x, see cgo/ffmpeg) and the ffmpeg build tag:
 //
 //	go run -tags ffmpeg ./example/ffmpeg-decode-jpeg -every 10s -n 6 -o thumb-%02d.jpg clip.mp4
 //
@@ -79,7 +78,6 @@ func run(in, pattern string, every time.Duration, n, quality int) error {
 
 	saved := 0
 	var next time.Duration
-	decoding := false // from the key frame of the next picture on
 	for saved < n {
 		pkt, err := src.ReadPacket()
 		if err == io.EOF {
@@ -88,21 +86,18 @@ func run(in, pattern string, every time.Duration, n, quality int) error {
 		if err != nil {
 			return err
 		}
-		if int(pkt.Idx) != video {
+		// Only key frames are decoded, so whole GOPs are skipped.
+		if int(pkt.Idx) != video || !pkt.IsKeyFrame || pkt.Time < next {
 			continue
 		}
-		if !decoding {
-			if !pkt.IsKeyFrame || pkt.Time < next {
-				continue // skip whole GOPs without decoding them
-			}
-			decoding = true
-		}
-		frame, err := dec.Decode(pkt.Data)
+		// DecodeSingle gives the picture of this packet at once, even
+		// when the stream has B-frames and the decoder would hold it back.
+		frame, err := dec.DecodeSingle(pkt.Data)
 		if err != nil {
 			return err
 		}
 		if frame == nil {
-			continue // the decoder needs more packets
+			continue
 		}
 		name := fmt.Sprintf(pattern, saved+1)
 		f, err := os.Create(name)
@@ -120,7 +115,7 @@ func run(in, pattern string, every time.Duration, n, quality int) error {
 		}
 		log.Printf("%s at %v", name, pkt.Time.Round(time.Millisecond))
 		saved++
-		next, decoding = pkt.Time+every, false
+		next = pkt.Time + every
 	}
 	if saved == 0 {
 		return errors.New("no picture decoded")

@@ -258,7 +258,28 @@ vdk
 | `format/webrtcv3` | legacy | pion v3 muxer; depends on `pion/dtls/v2`, which has unfixed advisories. Move to `webrtcv4` |
 | `format/webrtc` | legacy | first WebRTC muxer |
 | `format/mp4f`, `format/mp4m`, `format/mse`, `format/nvr`, `format/raw` | special-purpose | fMP4 writers used by RTSPtoWeb, MSE over HTTP, NVR storage, raw dumps; `mp4f` writes G.711 only after `SetG711(true)` |
-| `cgo/ffmpeg`, `av/transcode` | optional | decoding and audio transcoding; needs ffmpeg headers and cgo |
+| `cgo/ffmpeg`, `av/transcode` | optional | in-process H.264 decoding to `image.YCbCr`, audio decoding, encoding and resampling (FFmpeg 4.0 to 7.x, libswresample); needs cgo and the FFmpeg development packages, see below |
+
+### The optional FFmpeg bindings
+
+`cgo/ffmpeg` is the only package that uses cgo. Nothing else in vdk
+imports it, so `go get github.com/deepch/vdk` and building any other
+package never need FFmpeg. A program that imports `cgo/ffmpeg` needs a C
+compiler, pkg-config and the FFmpeg development packages (FFmpeg 4.0 to
+7.x):
+
+```sh
+# Debian, Ubuntu
+sudo apt install gcc pkg-config libavcodec-dev libavutil-dev libswresample-dev
+# macOS
+brew install pkg-config ffmpeg
+# Alpine
+apk add gcc musl-dev pkgconf ffmpeg-dev
+```
+
+Without them the build stops with `libavcodec/avcodec.h: No such file or
+directory` or `Package libavcodec was not found in the pkg-config search
+path`. See [cgo/ffmpeg](cgo/ffmpeg) for details.
 
 ## Projects built on vdk
 
