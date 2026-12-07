@@ -121,9 +121,11 @@ The first word groups related examples in a directory listing.
   [ffmpeg-transcode](ffmpeg-transcode), which pipe media through it.
 - [ffmpeg-audio-transcode](ffmpeg-audio-transcode) and
   [ffmpeg-decode-jpeg](ffmpeg-decode-jpeg) use the cgo bindings in
-  [cgo/ffmpeg](../cgo/ffmpeg) and build only with `-tags ffmpeg`, cgo and the
-  FFmpeg 4.x development libraries (with libavresample). Without the tag
-  they are skipped by `go build ./example/...`.
+  [cgo/ffmpeg](../cgo/ffmpeg) and build only with `-tags ffmpeg`, cgo,
+  pkg-config and the FFmpeg 4.0 or newer development libraries
+  (`apt install pkg-config libavcodec-dev libavutil-dev libswresample-dev`,
+  `brew install pkg-config ffmpeg`). Without the tag they are skipped by
+  `go build ./example/...`; CI tests them with the tag.
 
 ## Tests
 

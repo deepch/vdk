@@ -284,7 +284,8 @@ func (self AudioFrame) HasSameFormat(other AudioFrame) bool {
 	return true
 }
 
-// Split sample audio sample from this frame.
+// Slice returns samples [start, end) of this frame. Packed formats hold
+// every channel of a sample in one plane.
 func (self AudioFrame) Slice(start int, end int) (out AudioFrame) {
 	if start > end {
 		panic(fmt.Sprintf("av: AudioFrame split failed start=%d end=%d invalid", start, end))
@@ -293,6 +294,9 @@ func (self AudioFrame) Slice(start int, end int) (out AudioFrame) {
 	out.Data = append([][]byte(nil), out.Data...)
 	out.SampleCount = end - start
 	size := self.SampleFormat.BytesPerSample()
+	if !self.SampleFormat.IsPlanar() {
+		size *= self.ChannelLayout.Count()
+	}
 	for i := range out.Data {
 		out.Data[i] = out.Data[i][start*size : end*size]
 	}
