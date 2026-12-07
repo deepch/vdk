@@ -9,8 +9,8 @@
 //	go run ./example/file-remux rtsp://192.168.1.10/stream live.ts   # Ctrl+C to stop
 //
 // Inputs: .mp4 .ts .flv .mkv .webm .aac and rtsp:// rtmp:// dvrip:// URLs.
-// Outputs: .mp4 (H.264, AAC), .ts (H.264, H.265, AAC), .flv (H.264, H.265,
-// AAC), .mkv (H.264, H.265, AAC, G.711, PCM, Opus), .aac (AAC).
+// Outputs: .mp4 (H.264, AAC, G.711), .ts (H.264, H.265, AAC), .flv (H.264,
+// H.265, AAC, G.711), .mkv (H.264, H.265, AAC, G.711, PCM, Opus), .aac (AAC).
 package main
 
 import (

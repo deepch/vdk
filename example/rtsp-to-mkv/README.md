@@ -1,6 +1,6 @@
 # rtsp-to-mkv
 
-`rtsp-to-mkv` records an RTSP stream into Matroska. Unlike MP4, Matroska holds H.265, G.711 and Opus, so most camera streams fit as they are. With -o - the stream goes to stdout as live Matroska, every frame flushed at once, ready for a player.
+`rtsp-to-mkv` records an RTSP stream into Matroska. Unlike MP4, Matroska holds H.265 and Opus (and G.711), so most camera streams fit as they are. With -o - the stream goes to stdout as live Matroska, every frame flushed at once, ready for a player.
 
 A file gets Cues (seek index) and a duration when the recording ends after -d, on Ctrl+C, or when the camera changes its codec parameters.
 

@@ -7,7 +7,7 @@ import (
 	"github.com/deepch/vdk/av/avutil"
 )
 
-var CodecTypes = []av.CodecType{av.H264, av.AAC}
+var CodecTypes = []av.CodecType{av.H264, av.AAC, av.PCM_ALAW, av.PCM_MULAW}
 
 func Handler(h *avutil.RegisterHandler) {
 	h.Ext = ".mp4"

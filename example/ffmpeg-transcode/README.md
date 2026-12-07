@@ -1,6 +1,6 @@
 # ffmpeg-transcode
 
-`ffmpeg-transcode` re-encodes a stream with the ffmpeg command line while vdk does the input and output: vdk reads the source (file, rtsp://, rtmp://, dvrip://), pipes it to ffmpeg as live Matroska, reads ffmpeg's Matroska output back as packets and writes them to any vdk output (file or rtmp://). No cgo is needed, and Matroska carries every codec vdk knows, so G.711 camera audio can become AAC for RTMP or MP4, H.265 can become H.264 for browsers, or a 4K stream a small preview.
+`ffmpeg-transcode` re-encodes a stream with the ffmpeg command line while vdk does the input and output: vdk reads the source (file, rtsp://, rtmp://, dvrip://), pipes it to ffmpeg as live Matroska, reads ffmpeg's Matroska output back as packets and writes them to any vdk output (file or rtmp://). No cgo is needed, and Matroska carries every codec vdk knows, so G.711 camera audio can become AAC for browsers or YouTube, H.265 can become H.264 for browsers, or a 4K stream a small preview.
 
 ## Run
 

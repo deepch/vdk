@@ -88,7 +88,25 @@ func (f *TrackFragmenter) Track() (*fmp4io.Track, error) {
 			},
 		}
 	default:
-		return nil, fmt.Errorf("mp4: codec type=%v is not supported", f.codecData.Type())
+		switch t := f.codecData.Type(); t {
+		case av.PCM_ALAW, av.PCM_MULAW:
+			// One tick per sample: a G.711 packet of n bytes lasts n ticks.
+			ac := f.codecData.(av.AudioCodecData)
+			f.timeScale = uint32(ac.SampleRate())
+			format := fmp4io.ALAW
+			if t == av.PCM_MULAW {
+				format = fmp4io.ULAW
+			}
+			sample.SampleDesc.G711Desc = &fmp4io.G711Desc{
+				Format:           format,
+				DataRefIdx:       1,
+				NumberOfChannels: uint16(ac.ChannelLayout().Count()),
+				SampleSize:       16,
+				SampleRate:       float64(ac.SampleRate()),
+			}
+		default:
+			return nil, fmt.Errorf("mp4: codec type=%v is not supported", t)
+		}
 	}
 	trackAtom := &fmp4io.Track{
 		Header: &fmp4io.TrackHeader{

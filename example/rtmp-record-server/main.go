@@ -31,7 +31,7 @@ import (
 func main() {
 	listen := flag.String("listen", ":1935", "RTMP address")
 	dir := flag.String("dir", "recordings", "output directory")
-	ext := flag.String("format", "mkv", "container: mkv, flv, mp4 (H.264/AAC only) or ts")
+	ext := flag.String("format", "mkv", "container: mkv, flv, mp4 (H.264, AAC, G.711 only) or ts")
 	timeout := flag.Duration("timeout", 10*time.Second, "end a recording when its publisher sends nothing this long")
 	flag.Usage = func() {
 		fmt.Fprintln(flag.CommandLine.Output(), "usage: rtmp-record-server [-listen :1935] [-dir recordings] [-format mkv] [-timeout 10s]")

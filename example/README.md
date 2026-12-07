@@ -33,7 +33,7 @@ Inputs are opened with [av/avutil](../av/avutil), so wherever an example reads
 
 | Example | What it does |
 | --- | --- |
-| [rtsp-to-mp4](rtsp-to-mp4) | Record RTSP into MP4 (H.264/AAC) |
+| [rtsp-to-mp4](rtsp-to-mp4) | Record RTSP into MP4 (H.264, AAC, G.711) |
 | [rtsp-to-mkv](rtsp-to-mkv) | Record RTSP into Matroska, or pipe live MKV to a player |
 | [rtsp-to-udp](rtsp-to-udp) | Re-send RTSP as MPEG-TS over UDP (unicast or multicast) |
 | [rtsp-to-http-flv](rtsp-to-http-flv) | Serve RTSP as HTTP-FLV for flv.js/mpegts.js, VLC, OBS |

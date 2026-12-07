@@ -1,6 +1,6 @@
 // Command rtsp-to-mp4 records an RTSP stream into an MP4 file. Recording
-// starts at a key frame; tracks MP4 cannot hold (H.265, G.711, Opus) are
-// dropped. It stops after -d or on Ctrl+C and always writes the MP4 index.
+// starts at a key frame; tracks format/mp4 does not write (H.265, Opus)
+// are dropped; G.711 is kept. It stops after -d or on Ctrl+C and always writes the MP4 index.
 //
 //	go run ./example/rtsp-to-mp4 -d 30s -o clip.mp4 rtsp://user:pass@192.168.1.10/stream
 package main

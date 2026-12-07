@@ -147,6 +147,12 @@ func NewMuxer(codecs []av.CodecData, opts Options) (*Muxer, error) {
 		} else if audio {
 			continue
 		}
+		if t := c.Type(); t == av.PCM_ALAW || t == av.PCM_MULAW {
+			// fMP4 can carry G.711, but HLS players do not take it
+			// (hls.js needs MSE support, Apple's HLS spec does not list
+			// it): the stream would fail instead of playing silent.
+			continue
+		}
 		if _, err := fmp4.NewTrack(c); err != nil {
 			continue // not supported by fMP4
 		}

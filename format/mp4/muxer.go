@@ -30,7 +30,7 @@ func NewMuxer(w io.WriteSeeker) *Muxer {
 
 func (self *Muxer) newStream(codec av.CodecData) (err error) {
 	switch codec.Type() {
-	case av.H264, av.H265, av.AAC:
+	case av.H264, av.H265, av.AAC, av.PCM_ALAW, av.PCM_MULAW:
 
 	default:
 		err = fmt.Errorf("mp4: codec type=%v is not supported", codec.Type())
@@ -88,6 +88,10 @@ func (self *Muxer) newStream(codec av.CodecData) (err error) {
 	}
 
 	stream.timeScale = 90000
+	if isG711(codec.Type()) {
+		// one tick per sample: a packet of n bytes lasts n ticks
+		stream.timeScale = int64(codec.(av.AudioCodecData).SampleRate())
+	}
 	stream.muxer = self
 	self.streams = append(self.streams, stream)
 
@@ -153,6 +157,27 @@ func (self *Stream) fillTrackAtom() (err error) {
 			Conf: &mp4io.ElemStreamDesc{
 				DecConfig: codec.MPEG4AudioConfigBytes(),
 			},
+		}
+		self.trackAtom.Header.Volume = 1
+		self.trackAtom.Header.AlternateGroup = 1
+		self.trackAtom.Media.Handler = &mp4io.HandlerRefer{
+			SubType: [4]byte{'s', 'o', 'u', 'n'},
+			Name:    []byte("Sound Handler"),
+		}
+		self.trackAtom.Media.Info.Sound = &mp4io.SoundMediaInfo{}
+
+	} else if isG711(self.Type()) {
+		codec := self.CodecData.(av.AudioCodecData)
+		format := mp4io.ALAW
+		if self.Type() == av.PCM_MULAW {
+			format = mp4io.ULAW
+		}
+		self.sample.SampleDesc.G711Desc = &mp4io.G711Desc{
+			Format:           format,
+			DataRefIdx:       1,
+			NumberOfChannels: uint16(codec.ChannelLayout().Count()),
+			SampleSize:       16,
+			SampleRate:       float64(codec.SampleRate()),
 		}
 		self.trackAtom.Header.Volume = 1
 		self.trackAtom.Header.AlternateGroup = 1
@@ -250,7 +275,13 @@ func (self *Stream) writePacket(pkt av.Packet, rawdur time.Duration) (err error)
 func (self *Muxer) WriteTrailer() (err error) {
 	for _, stream := range self.streams {
 		if stream.lastpkt != nil {
-			if err = stream.writePacket(*stream.lastpkt, 0); err != nil {
+			// The last packet has no successor to take its duration
+			// from. G.711 knows it from the size.
+			var dur time.Duration
+			if isG711(stream.Type()) {
+				dur, _ = stream.CodecData.(av.AudioCodecData).PacketDuration(stream.lastpkt.Data)
+			}
+			if err = stream.writePacket(*stream.lastpkt, dur); err != nil {
 				return
 			}
 			stream.lastpkt = nil
@@ -308,4 +339,8 @@ func (self *Muxer) WriteTrailer() (err error) {
 	}
 
 	return
+}
+
+func isG711(t av.CodecType) bool {
+	return t == av.PCM_ALAW || t == av.PCM_MULAW
 }

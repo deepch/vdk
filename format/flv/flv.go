@@ -55,6 +55,12 @@ func NewMetadataByStreams(streams []av.CodecData) (metadata flvio.AMFMap, err er
 			case av.SPEEX:
 				metadata["audiocodecid"] = flvio.SOUND_SPEEX
 
+			case av.PCM_ALAW:
+				metadata["audiocodecid"] = flvio.SOUND_ALAW
+
+			case av.PCM_MULAW:
+				metadata["audiocodecid"] = flvio.SOUND_MULAW
+
 			default:
 				err = fmt.Errorf("flv: metadata: unsupported audio codecType=%v", stream.Type())
 				return
@@ -149,6 +155,22 @@ func (self *Prober) PushTag(tag flvio.Tag, timestamp int32) (err error) {
 				self.CacheTag(tag, timestamp)
 			}
 
+		case flvio.SOUND_ALAW, flvio.SOUND_MULAW:
+			// G.711 has no sequence header: the first tag gives the
+			// codec. FLV G.711 is always 8 kHz (the rate bits are not
+			// used); vdk handles it as mono.
+			if !self.GotAudio {
+				stream := codec.NewPCMAlawCodecData()
+				if tag.SoundFormat == flvio.SOUND_MULAW {
+					stream = codec.NewPCMMulawCodecData()
+				}
+				self.AudioStreamIdx = len(self.Streams)
+				self.Streams = append(self.Streams, stream)
+				self.GotAudio = true
+			}
+			// every tag is audio data: keep all of them while probing
+			self.CacheTag(tag, timestamp)
+
 		case flvio.SOUND_NELLYMOSER:
 			if !self.GotAudio {
 				stream := fake.CodecData{
@@ -208,7 +230,7 @@ func (self *Prober) TagToPacket(tag flvio.Tag, timestamp int32) (pkt av.Packet, 
 			ok = true
 			pkt.Data = tag.Data
 
-		case flvio.SOUND_NELLYMOSER:
+		case flvio.SOUND_NELLYMOSER, flvio.SOUND_ALAW, flvio.SOUND_MULAW:
 			ok = true
 			pkt.Data = tag.Data
 		}
@@ -241,6 +263,26 @@ func hevcTag(tag flvio.Tag) flvio.Tag {
 	return tag
 }
 
+// g711Tag returns the audio tag header of G.711 as ffmpeg and Flash
+// write it: rate bits 0 (G.711 is always 8 kHz in FLV), 16-bit, mono
+// unless the stream says stereo.
+func g711Tag(stream av.CodecData) flvio.Tag {
+	tag := flvio.Tag{
+		Type:        flvio.TAG_AUDIO,
+		SoundFormat: flvio.SOUND_ALAW,
+		SoundRate:   flvio.SOUND_5_5Khz,
+		SoundSize:   flvio.SOUND_16BIT,
+		SoundType:   flvio.SOUND_MONO,
+	}
+	if stream.Type() == av.PCM_MULAW {
+		tag.SoundFormat = flvio.SOUND_MULAW
+	}
+	if a, ok := stream.(av.AudioCodecData); ok && a.ChannelLayout().Count() == 2 {
+		tag.SoundType = flvio.SOUND_STEREO
+	}
+	return tag
+}
+
 func CodecDataToTag(stream av.CodecData) (_tag flvio.Tag, ok bool, err error) {
 	switch stream.Type() {
 	case av.H264:
@@ -267,6 +309,8 @@ func CodecDataToTag(stream av.CodecData) (_tag flvio.Tag, ok bool, err error) {
 		_tag = tag
 	case av.NELLYMOSER:
 	case av.SPEEX:
+	case av.PCM_ALAW, av.PCM_MULAW:
+		// G.711 has no sequence header; every audio tag names the codec.
 
 	case av.AAC:
 		aac := stream.(aacparser.CodecData)
@@ -386,6 +430,10 @@ func PacketToTag(pkt av.Packet, stream av.CodecData) (tag flvio.Tag, timestamp i
 			SoundFormat: flvio.SOUND_NELLYMOSER,
 			Data:        pkt.Data,
 		}
+
+	case av.PCM_ALAW, av.PCM_MULAW:
+		tag = g711Tag(stream)
+		tag.Data = pkt.Data
 	}
 
 	timestamp = flvio.TimeToTs(pkt.Time)
@@ -414,7 +462,7 @@ func NewMuxer(w io.Writer) *Muxer {
 	return NewMuxerWriteFlusher(bufio.NewWriterSize(w, pio.RecommendBufioSize))
 }
 
-var CodecTypes = []av.CodecType{av.H264, av.AAC, av.SPEEX, av.H265}
+var CodecTypes = []av.CodecType{av.H264, av.AAC, av.SPEEX, av.H265, av.PCM_ALAW, av.PCM_MULAW}
 
 func (self *Muxer) WriteHeader(streams []av.CodecData) (err error) {
 	var flags uint8

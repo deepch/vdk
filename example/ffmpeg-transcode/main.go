@@ -3,8 +3,8 @@
 // rtmp://, dvrip://), pipes it to ffmpeg as live Matroska, reads ffmpeg's
 // Matroska output back as packets and writes them to any vdk output (file
 // or rtmp://). No cgo is needed, and Matroska carries every codec vdk
-// knows, so G.711 camera audio can become AAC for RTMP or MP4, H.265 can
-// become H.264 for browsers, or a 4K stream a small preview.
+// knows, so G.711 camera audio can become AAC for browsers or YouTube, H.265
+// can become H.264 for browsers, or a 4K stream a small preview.
 //
 //	go run ./example/ffmpeg-transcode -acodec aac rtsp://cam/stream rtmp://localhost/live/cam
 //	go run ./example/ffmpeg-transcode -vcodec libx264 -width 640 -vb 800k big.mkv small.mp4

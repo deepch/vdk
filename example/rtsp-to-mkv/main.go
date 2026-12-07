@@ -1,6 +1,6 @@
 // Command rtsp-to-mkv records an RTSP stream into Matroska. Unlike MP4,
-// Matroska holds H.265, G.711 and Opus, so most camera streams fit as they
-// are. With -o - the stream goes to stdout as live Matroska, every frame
+// Matroska holds H.265 and Opus (and G.711), so most camera streams fit as
+// they are. With -o - the stream goes to stdout as live Matroska, every frame
 // flushed at once, ready for a player:
 //
 //	go run ./example/rtsp-to-mkv -o cam.mkv rtsp://user:pass@192.168.1.10/stream
