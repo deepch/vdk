@@ -696,7 +696,14 @@ func (self CodecData) Resolution() string {
 	return fmt.Sprintf("%vx%v", self.Width(), self.Height())
 }
 
+// Tag returns the RFC 6381 codecs parameter, "avc1." and the profile_idc,
+// constraint flags and level_idc of the SPS in hex. Without an SPS it falls
+// back to the decoder configuration record fields.
 func (self CodecData) Tag() string {
+	if len(self.RecordInfo.SPS) > 0 && len(self.RecordInfo.SPS[0]) >= 4 {
+		sps := self.RecordInfo.SPS[0]
+		return fmt.Sprintf("avc1.%02X%02X%02X", sps[1], sps[2], sps[3])
+	}
 	return fmt.Sprintf("avc1.%02X%02X%02X", self.RecordInfo.AVCProfileIndication, self.RecordInfo.ProfileCompatibility, self.RecordInfo.AVCLevelIndication)
 }
 
@@ -729,6 +736,10 @@ func NewCodecDataFromAVCDecoderConfRecord(record []byte) (self CodecData, err er
 }
 
 func NewCodecDataFromSPSAndPPS(sps, pps []byte) (self CodecData, err error) {
+	if len(sps) < 4 || len(pps) == 0 {
+		err = fmt.Errorf("h264parser: SPS of %d bytes, PPS of %d bytes", len(sps), len(pps))
+		return
+	}
 	recordinfo := AVCDecoderConfRecord{}
 	recordinfo.AVCProfileIndication = sps[1]
 	recordinfo.ProfileCompatibility = sps[2]

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/deepch/vdk/av"
@@ -185,7 +186,11 @@ func (self *Stream) fillTrackAtom() (err error) {
 	self.trackAtom.Media.Header.Duration = int32(self.duration)
 
 	if self.Type() == av.H264 {
-		codec := self.CodecData.(h264parser.CodecData)
+		codec, err := h264Codec(self.CodecData.(h264parser.CodecData))
+		if err != nil {
+			return err
+		}
+		self.CodecData = codec
 		width, height := codec.Width(), codec.Height()
 		self.sample.SampleDesc.AVC1Desc = &mp4io.AVC1Desc{
 			DataRefIdx:           1,
@@ -208,11 +213,16 @@ func (self *Stream) fillTrackAtom() (err error) {
 		self.trackAtom.Media.Info.Video = &mp4io.VideoMediaInfo{
 			Flags: 0x000001,
 		}
-		self.codecString = fmt.Sprintf("avc1.%02X%02X%02X", codec.RecordInfo.AVCProfileIndication, codec.RecordInfo.ProfileCompatibility, codec.RecordInfo.AVCLevelIndication)
+		self.codecString = codec.Tag()
 	} else if self.Type() == av.H265 {
-		codec := self.CodecData.(h265parser.CodecData)
+		codec, err := h265Codec(self.CodecData.(h265parser.CodecData))
+		if err != nil {
+			return err
+		}
+		self.CodecData = codec
 		width, height := codec.Width(), codec.Height()
 
+		// mp4io.HEV1 is the 'hvc1' sample entry
 		self.sample.SampleDesc.HV1Desc = &mp4io.HV1Desc{
 			DataRefIdx:           1,
 			HorizontalResolution: 72,
@@ -224,6 +234,8 @@ func (self *Stream) fillTrackAtom() (err error) {
 			ColorTableId:         -1,
 			Conf:                 &mp4io.HV1Conf{Data: codec.AVCDecoderConfRecordBytes()},
 		}
+		self.trackAtom.Header.TrackWidth = float64(width)
+		self.trackAtom.Header.TrackHeight = float64(height)
 
 		self.trackAtom.Media.Handler = &mp4io.HandlerRefer{
 			SubType: [4]byte{'v', 'i', 'd', 'e'},
@@ -232,8 +244,7 @@ func (self *Stream) fillTrackAtom() (err error) {
 		self.trackAtom.Media.Info.Video = &mp4io.VideoMediaInfo{
 			Flags: 0x000001,
 		}
-		//self.codecString = fmt.Sprintf("hvc1.%02X%02X%02X", codec.RecordInfo.AVCProfileIndication, codec.RecordInfo.ProfileCompatibility, codec.RecordInfo.AVCLevelIndication)
-		self.codecString = "hev1.1.6.L120.90"
+		self.codecString = codec.Tag()
 
 	} else if self.Type() == av.AAC {
 		codec := self.CodecData.(aacparser.CodecData)
@@ -306,7 +317,24 @@ func (element *Muxer) WriteHeader(streams []av.CodecData) error {
 	return nil
 }
 
+// GetInit returns the codec string (the codecs parameter of the MIME type
+// for MediaSource.addSourceBuffer, "avc1.64001F,mp4a.40.2") and the init
+// segment. When InitSegment fails it returns "" and nil; see InitSegment.
 func (element *Muxer) GetInit(streams []av.CodecData) (string, []byte) {
+	meta, init, err := element.InitSegment(streams)
+	if err != nil {
+		return "", nil
+	}
+	return meta, init
+}
+
+// InitSegment returns the codec string and the init segment of the streams
+// given to WriteHeader. It fails with ErrNoParameterSets while an H.264 or
+// H.265 track has no parameter sets yet (format/rtspv2 with WaitCodec set):
+// a codec string made from such a track ("avc1.000000") is rejected by
+// addSourceBuffer and the init segment would have no SPS to decode with.
+// Call WriteHeader and InitSegment again with the updated codec data.
+func (element *Muxer) InitSegment(streams []av.CodecData) (string, []byte, error) {
 	moov := &mp4io.Movie{
 		Header: &mp4io.MovieHeader{
 			PreferredRate:     1,
@@ -326,20 +354,22 @@ func (element *Muxer) GetInit(streams []av.CodecData) (string, []byte) {
 		},
 		Unknowns: []mp4io.Atom{element.buildMvex()},
 	}
-	var meta string
+	if len(element.streams) == 0 {
+		return "", nil, fmt.Errorf("mp4f: no streams, call WriteHeader with H.264, H.265 or AAC")
+	}
+	var codecs []string
 	for _, stream := range element.streams {
 		if err := stream.fillTrackAtom(); err != nil {
-			return meta, []byte{}
+			return "", nil, err
 		}
 		moov.Tracks = append(moov.Tracks, stream.trackAtom)
-		meta += stream.codecString + ","
+		codecs = append(codecs, stream.codecString)
 	}
-	meta = meta[:len(meta)-1]
 	ftypeData := []byte{0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x36, 0x00, 0x00, 0x00, 0x01, 0x69, 0x73, 0x6f, 0x36, 0x64, 0x61, 0x73, 0x68}
 	file := make([]byte, moov.Len()+len(ftypeData))
 	copy(file, ftypeData)
 	moov.Marshal(file[len(ftypeData):])
-	return meta, file
+	return strings.Join(codecs, ","), file, nil
 }
 
 // stream returns the track of an input packet and the packet with Idx
@@ -359,35 +389,72 @@ func (element *Muxer) stream(pkt av.Packet) (*Stream, av.Packet) {
 	return element.streams[i], pkt
 }
 
-// packetDuration is how long pkt lasts: for G.711 its size in samples, else the
-// time since the stream's previous packet.
-func (stream *Stream) packetDuration(pkt av.Packet) time.Duration {
+// next takes the next packet of a stream and returns the packet to write
+// and how long it lasts, or ok false when there is none yet. A G.711
+// packet lasts its size in samples and is written at once. Other packets
+// are held back until the next one of the stream comes, so that each
+// lasts until the next one starts: the duration of the last packet is not
+// known from the packets before it, and a sample that lasts 0 (as the
+// first one did) makes Safari drop frames and stop with InvalidStateError.
+// Video packets with the same time are the slices of one frame (the RTSP
+// client sends each NAL unit as a packet) and are joined into one sample.
+func (stream *Stream) next(pkt av.Packet) (out av.Packet, dur time.Duration, ok bool) {
 	if t := stream.Type(); t == av.PCM_ALAW || t == av.PCM_MULAW {
 		d, _ := stream.CodecData.(av.AudioCodecData).PacketDuration(pkt.Data)
-		return d
+		return pkt, d, true
 	}
-	if stream.lastpkt != nil {
-		return pkt.Time - stream.lastpkt.Time
+	prev := stream.pending
+	if prev != nil && pkt.Time == prev.Time && stream.Type().IsVideo() {
+		prev.Data = append(prev.Data, pkt.Data...)
+		prev.IsKeyFrame = prev.IsKeyFrame || pkt.IsKeyFrame
+		return
 	}
-	return 0
+	held := pkt
+	held.Data = append([]byte(nil), pkt.Data...) // the caller may reuse its buffer
+	stream.pending = &held
+	if prev == nil {
+		return
+	}
+	dur = pkt.Time - prev.Time
+	if dur <= 0 { // time went back or stood still
+		dur = prev.Duration
+	}
+	if dur <= 0 {
+		dur = stream.lastDur
+	}
+	if dur <= 0 {
+		if ac, isAudio := stream.CodecData.(av.AudioCodecData); isAudio {
+			dur, _ = ac.PacketDuration(prev.Data)
+		}
+	}
+	stream.lastDur = dur
+	if stream.Type() == av.H265 {
+		prev.Data = stripParameterSets(prev.Data, stream.CodecData.(h265parser.CodecData))
+	}
+	return *prev, dur, true
 }
 
+// WritePacket adds a packet and returns a fragment when one is complete.
+// A fragment is cut after SetMaxFrames + 1 samples of the track, with GOP
+// at the first key frame after that. Each packet (except G.711) is written
+// when the next packet of its stream comes, see Stream.next.
 func (element *Muxer) WritePacket(pkt av.Packet, GOP bool) (bool, []byte, error) {
 	stream, pkt := element.stream(pkt)
 	if stream == nil {
 		return false, nil, nil
 	}
-	if GOP {
-		ts := stream.packetDuration(pkt)
-		got, buf, err := stream.writePacketV3(pkt, ts, element.maxFrames)
-		stream.lastpkt = &pkt
-		if err != nil {
-			return false, []byte{}, err
-		}
-		return got, buf, err
+	pkt, ts, ok := stream.next(pkt)
+	if !ok {
+		return false, nil, nil
 	}
-	ts := stream.packetDuration(pkt)
-	got, buf, err := stream.writePacketV2(pkt, ts, element.maxFrames)
+	var got bool
+	var buf []byte
+	var err error
+	if GOP {
+		got, buf, err = stream.writePacketV3(pkt, ts, element.maxFrames)
+	} else {
+		got, buf, err = stream.writePacketV2(pkt, ts, element.maxFrames)
+	}
 	stream.lastpkt = &pkt
 	if err != nil {
 		return false, []byte{}, err
@@ -498,10 +565,9 @@ func (element *Stream) writePacketV3(pkt av.Packet, rawdur time.Duration, maxFra
 					Time:    uint64(element.dts),
 				},
 				Run: &mp4fio.TrackFragRun{
-					Flags:            0x000b05,
-					FirstSampleFlags: 0x02000000,
-					DataOffset:       0,
-					Entries:          []mp4io.TrackFragRunEntry{},
+					Flags:      trunFlags,
+					DataOffset: 0,
+					Entries:    []mp4io.TrackFragRunEntry{},
 				},
 			},
 		}
@@ -510,6 +576,7 @@ func (element *Stream) writePacketV3(pkt av.Packet, rawdur time.Duration, maxFra
 	runEnrty := mp4io.TrackFragRunEntry{
 		Duration: uint32(element.timeToTs(rawdur)),
 		Size:     uint32(len(pkt.Data)),
+		Flags:    sampleFlags(element.Type(), pkt.IsKeyFrame),
 		Cts:      uint32(element.timeToTs(pkt.CompositionTime)),
 	}
 	element.moof.Tracks[0].Run.Entries = append(element.moof.Tracks[0].Run.Entries, runEnrty)
@@ -518,6 +585,22 @@ func (element *Stream) writePacketV3(pkt av.Packet, rawdur time.Duration, maxFra
 	element.dts += element.timeToTs(rawdur)
 	return got, out, nil
 }
+
+// trunFlags: data offset, and duration, size, flags and composition time
+// offset for every sample.
+const trunFlags = mp4io.TRUN_DATA_OFFSET | mp4io.TRUN_SAMPLE_DURATION | mp4io.TRUN_SAMPLE_SIZE | mp4io.TRUN_SAMPLE_FLAGS | mp4io.TRUN_SAMPLE_CTS
+
+// sampleFlags marks key frames, and all audio samples, as sync samples
+// that depend on no other; other video samples as depending on others.
+// Before, the first sample of every fragment was marked a key frame, also
+// when the fragment was cut in the middle of a GOP.
+func sampleFlags(t av.CodecType, key bool) uint32 {
+	if key || !t.IsVideo() {
+		return uint32(fmp4io.SampleNoDependencies)
+	}
+	return uint32(fmp4io.SampleNonKeyframe)
+}
+
 func (element *Muxer) Finalize() []byte {
 	stream := element.streams[0]
 	stream.moof.Tracks[0].Run.DataOffset = uint32(stream.moof.Len() + 8)
@@ -553,10 +636,9 @@ func (element *Stream) writePacketV2(pkt av.Packet, rawdur time.Duration, maxFra
 					Time:    uint64(element.dts),
 				},
 				Run: &mp4fio.TrackFragRun{
-					Flags:            0x000b05,
-					FirstSampleFlags: 0x02000000,
-					DataOffset:       0,
-					Entries:          []mp4io.TrackFragRunEntry{},
+					Flags:      trunFlags,
+					DataOffset: 0,
+					Entries:    []mp4io.TrackFragRunEntry{},
 				},
 			},
 		}
@@ -565,6 +647,7 @@ func (element *Stream) writePacketV2(pkt av.Packet, rawdur time.Duration, maxFra
 	runEnrty := mp4io.TrackFragRunEntry{
 		Duration: uint32(element.timeToTs(rawdur)),
 		Size:     uint32(len(pkt.Data)),
+		Flags:    sampleFlags(element.Type(), pkt.IsKeyFrame),
 		Cts:      uint32(element.timeToTs(pkt.CompositionTime)),
 	}
 	element.moof.Tracks[0].Run.Entries = append(element.moof.Tracks[0].Run.Entries, runEnrty)

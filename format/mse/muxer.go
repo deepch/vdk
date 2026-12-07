@@ -42,11 +42,18 @@ func NewMuxer(r *http.Request, w http.ResponseWriter) (*Muxer, error) {
 	}, nil
 }
 
+// WriteHeader sends the codec string as a text message and the init
+// segment. It fails with mp4f.ErrNoParameterSets, sending nothing, while
+// an H.264 or H.265 stream has no parameter sets yet; call it again when
+// the source has them (format/rtspv2: SignalCodecUpdate).
 func (m *Muxer) WriteHeader(streams []av.CodecData) (err error) {
 	if err = m.m.WriteHeader(streams); err != nil {
 		return
 	}
-	meta, fist := m.m.GetInit(streams)
+	meta, fist, err := m.m.InitSegment(streams)
+	if err != nil {
+		return
+	}
 	if err = wsutil.WriteServerText(m.conn, []byte(meta)); err != nil {
 		return
 	}

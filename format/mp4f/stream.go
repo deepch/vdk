@@ -15,6 +15,8 @@ type Stream struct {
 	trackAtom              *mp4io.Track
 	idx                    int
 	lastpkt                *av.Packet
+	pending                *av.Packet    // held back until the next packet, see next
+	lastDur                time.Duration // duration of the last packet written
 	timeScale              int64
 	duration               int64
 	muxer                  *Muxer
