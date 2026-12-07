@@ -59,10 +59,13 @@ func (client *RTSPClient) RTPDemuxer(payloadRAW *[]byte) ([]*av.Packet, bool) {
 		return nil, false
 	}
 
+	ssrc := 1<<32 | uint64(binary.BigEndian.Uint32(content[12:16]))
 	switch int(content[1]) {
 	case client.videoID:
+		client.videoSSRC.Store(ssrc)
 		return client.handleVideo(content)
 	case client.audioID:
+		client.audioSSRC.Store(ssrc)
 		return client.handleAudio(content)
 	}
 	return nil, false

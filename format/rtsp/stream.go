@@ -1,6 +1,7 @@
 package rtsp
 
 import (
+	"sync/atomic"
 	"time"
 
 	"github.com/deepch/vdk/av"
@@ -24,6 +25,10 @@ type Stream struct {
 
 	// MPEG-TS payload (RFC 2250): demuxes the H.264 video out of it
 	mp2t *ts.Demuxer
+
+	// 1<<32|SSRC of the last RTP packet, 0 before the first one; shared by
+	// the copies HandleCodecDataChange makes
+	ssrc *atomic.Uint64
 
 	// set when the codec cannot be depacketized; such a stream is not set up
 	unsupported bool
