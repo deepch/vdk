@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,7 +14,7 @@ import (
 func TestRecord(t *testing.T) {
 	dir := t.TempDir()
 	addr := testmedia.FreeAddr(t)
-	go newServer(addr, dir, "mkv").ListenAndServe()
+	go newServer(context.Background(), addr, dir, "mkv", 10*time.Second, new(sync.WaitGroup)).ListenAndServe()
 	testmedia.WaitTCP(t, addr)
 
 	codecs, pkts := testmedia.Clip(t)

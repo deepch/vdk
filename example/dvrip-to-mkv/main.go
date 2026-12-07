@@ -7,7 +7,7 @@
 //
 //	go run ./example/dvrip-to-mkv -d 1m dvrip://admin:password@192.168.1.10/Main
 //
-// Files are named after the time they start: cam-2026-12-06T10-00-00.mkv.
+// Files are named after the time they start: cam-2026-12-06T10-00-00.000.mkv.
 package main
 
 import (

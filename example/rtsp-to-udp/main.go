@@ -9,6 +9,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -53,7 +54,7 @@ const tsPacket, perDatagram = 188, 7
 func (d *datagrams) Write(b []byte) (int, error) {
 	d.buf = append(d.buf, b...)
 	for len(d.buf) >= tsPacket*perDatagram {
-		if _, err := d.conn.Write(d.buf[:tsPacket*perDatagram]); err != nil {
+		if err := d.send(d.buf[:tsPacket*perDatagram]); err != nil {
 			return 0, err
 		}
 		d.buf = d.buf[tsPacket*perDatagram:]
@@ -66,8 +67,20 @@ func (d *datagrams) flush() error {
 	if len(d.buf) == 0 {
 		return nil
 	}
-	_, err := d.conn.Write(d.buf)
+	err := d.send(d.buf)
 	d.buf = d.buf[:0]
+	return err
+}
+
+// send writes one datagram. When nobody listens on a unicast address the
+// kernel answers with ICMP "port unreachable" and the next write on the
+// connected socket fails with ECONNREFUSED; UDP streaming carries on, so
+// the receiver can start (or restart) at any time.
+func (d *datagrams) send(b []byte) error {
+	_, err := d.conn.Write(b)
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return nil
+	}
 	return err
 }
 

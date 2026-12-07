@@ -24,6 +24,7 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/deepch/vdk/av"
 	"github.com/deepch/vdk/av/avutil"
 	"github.com/deepch/vdk/av/pubsub"
 	"github.com/deepch/vdk/format/rtmp"
@@ -84,7 +85,7 @@ func (s *server) publish(conn *rtmp.Conn) {
 	}
 	s.streams[name] = q
 	s.mu.Unlock()
-	log.Printf("%s: publishing %v", name, codecs)
+	log.Printf("%s: publishing %v", name, codecTypes(codecs))
 	defer func() {
 		s.mu.Lock()
 		delete(s.streams, name)
@@ -180,3 +181,12 @@ const page = `<!doctype html>
 })();
 </script>
 `
+
+// codecTypes lists the codec names of the tracks, e.g. [H264 AAC].
+func codecTypes(codecs []av.CodecData) []av.CodecType {
+	types := make([]av.CodecType, len(codecs))
+	for i, c := range codecs {
+		types[i] = c.Type()
+	}
+	return types
+}

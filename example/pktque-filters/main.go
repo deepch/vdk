@@ -3,16 +3,14 @@
 // packet's time before and after:
 //
 //   - WaitKeyFrame drops everything before the first video key frame,
-//
 //   - FixTime makes time start at zero and stay monotonic,
-//
 //   - CalcDuration fills in Duration from the gap to the previous packet,
-//
 //   - Walltime delivers packets at their own pace (like ffmpeg -re),
-//
 //   - dropAudio is a custom filter: any type with ModifyPacket is one.
 //
-//     go run ./example/pktque-filters -n 20 -wait -zero -dur clip.ts
+// Usage:
+//
+//	go run ./example/pktque-filters -n 20 -wait -zero -dur clip.ts
 package main
 
 import (

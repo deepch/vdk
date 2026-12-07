@@ -14,6 +14,7 @@ import (
 	"log"
 	"sync"
 
+	"github.com/deepch/vdk/av"
 	"github.com/deepch/vdk/av/avutil"
 	"github.com/deepch/vdk/av/pubsub"
 	"github.com/deepch/vdk/format/rtmp"
@@ -65,7 +66,7 @@ func (h *hub) publish(conn *rtmp.Conn) {
 	}
 	h.streams[path] = q
 	h.mu.Unlock()
-	log.Printf("publish %s: %v", path, codecs)
+	log.Printf("publish %s: %v", path, codecTypes(codecs))
 
 	defer func() {
 		h.mu.Lock()
@@ -94,4 +95,13 @@ func (h *hub) play(conn *rtmp.Conn) {
 	if err := avutil.CopyFile(conn, cursor); err != nil {
 		log.Printf("play %s: %v", path, err)
 	}
+}
+
+// codecTypes lists the codec names of the tracks, e.g. [H264 AAC].
+func codecTypes(codecs []av.CodecData) []av.CodecType {
+	types := make([]av.CodecType, len(codecs))
+	for i, c := range codecs {
+		types[i] = c.Type()
+	}
+	return types
 }
