@@ -1,8 +1,12 @@
 package srt
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -274,5 +278,53 @@ func TestAvutilOpen(t *testing.T) {
 	pkt, err := demuxer.ReadPacket()
 	if err != nil || pkt.Idx != 0 || !pkt.IsKeyFrame {
 		t.Fatalf("first packet %+v %v", pkt.Idx, err)
+	}
+}
+
+// TestListenerRejectCodes: a wrong stream id is "not found", a missing or
+// wrong passphrase a secret problem.
+func TestListenerRejectCodes(t *testing.T) {
+	addr := fmt.Sprintf("127.0.0.1:%d", freeUDPPort(t))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		url := fmt.Sprintf("srt://%s?mode=listener&streamid=publish:cam1&passphrase=%s", addr, testPassphrase)
+		_, err := DialContext(ctx, SRTClientOptions{URL: url})
+		done <- err
+	}()
+	// gosrt reports a rejection as "REJECT (<code in base 32>)".
+	code := func(r gosrt.RejectionReason) string {
+		return "REJECT (" + strconv.FormatUint(uint64(r), 32) + ")"
+	}
+	for _, tc := range []struct {
+		streamID, passphrase string
+		want                 gosrt.RejectionReason
+	}{
+		{"publish:other", testPassphrase, gosrt.REJX_NOTFOUND},
+		{"publish:cam1", "", gosrt.REJ_UNSECURE},
+		{"publish:cam1", "wrong-passphrase", gosrt.REJ_BADSECRET},
+	} {
+		config := gosrt.DefaultConfig()
+		config.StreamId = tc.streamID
+		config.Passphrase = tc.passphrase
+		var err error
+		for i := 0; i < 20; i++ { // the listener may not be up yet
+			var conn gosrt.Conn
+			if conn, err = gosrt.Dial("srt", addr, config); err == nil {
+				conn.Close()
+				t.Fatalf("%+v accepted", tc)
+			}
+			if strings.Contains(err.Error(), "REJECT") {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if !strings.Contains(err.Error(), code(tc.want)) {
+			t.Errorf("%s/%q: %v, want %s", tc.streamID, tc.passphrase, err, code(tc.want))
+		}
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("listener: %v", err)
 	}
 }

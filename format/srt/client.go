@@ -33,7 +33,16 @@
 // streamid, passphrase, pbkeylen, latency (ms), conntimeo (ms) and so on.
 // mode=caller (the default) connects to host:port; mode=listener listens on
 // host:port and takes the first caller that matches streamid (when set) and
-// passphrase, for example ffmpeg or OBS publishing to this process.
+// passphrase, for example ffmpeg or OBS publishing to this process. A
+// caller with another stream id is rejected with REJX_NOTFOUND, a missing
+// or unexpected encryption with REJ_UNSECURE, a wrong passphrase with
+// REJ_BADSECRET. DialContext bounds the handshake, the wait for a caller
+// and the probe with a context.
+//
+// The signal values follow rtspv2, not av/relay; relay.DialSRT is a ready
+// relay.Source for SRT, and the relay Hub dials srt:// URLs with it.
+//
+// Errors never contain the passphrase; RedactURL hides it for logs.
 package srt
 
 import (
@@ -45,6 +54,8 @@ import (
 	"log"
 	"net"
 	"net/url"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -103,7 +114,12 @@ type SRTClientOptions struct {
 // It follows rtspv2.RTSPClient: read OutgoingPacketQueue and Signals, or
 // use ReadPacket and Streams as an av.Demuxer, not both.
 type SRTClient struct {
-	// Signals carries SignalCodecUpdate and SignalStreamRTPStop.
+	// Signals carries SignalCodecUpdate and SignalStreamRTPStop. A
+	// SignalCodecUpdate is sent before the first packet of the new codec
+	// data is queued. A reader that checks Signals (without blocking)
+	// after taking a packet and before using it never sees a packet of
+	// the new codec data before the signal; it may see the signal a few
+	// packets early.
 	Signals chan int
 	// OutgoingPacketQueue carries the demuxed packets. Video packets hold
 	// one access unit in AVCC form (4-byte lengths) without parameter
@@ -122,17 +138,19 @@ type SRTClient struct {
 	demuxer  *ts.Demuxer
 	pending  []byte
 
-	mu       sync.Mutex
-	video    *track
-	audio    *track
-	ready    bool
-	readyCh  chan struct{}
-	waiting  []*av.Packet
-	codecs   []av.CodecData
-	base     time.Duration
-	baseSet  bool
-	readErr  error
-	timedOut bool
+	mu      sync.Mutex
+	video   *track
+	audio   *track
+	ready   bool
+	readyCh chan struct{}
+	waiting []*av.Packet
+	codecs  []av.CodecData
+	// probeCodecs is codecs when the probe ended, for CodecData.
+	probeCodecs []av.CodecData
+	base        time.Duration
+	baseSet     bool
+	readErr     error
+	timedOut    bool
 
 	done      chan struct{}
 	closeOnce sync.Once
@@ -158,28 +176,82 @@ const ptsWrap = time.Duration(1<<33) * time.Second / 90000
 
 // Dial connects to (or, with mode=listener, waits for) an SRT peer, reads
 // the transport stream until the codec data of its streams is known and
-// starts delivering packets.
+// starts delivering packets. It is DialContext with context.Background.
 func Dial(options SRTClientOptions) (*SRTClient, error) {
+	return DialContext(context.Background(), options)
+}
+
+// DialContext is Dial bounded by ctx: cancelling ctx before Dial returns
+// aborts the handshake, the wait for a caller (closing the listener and
+// freeing the port) and the wait for codec data. Once Dial has returned,
+// ctx no longer matters; use Close.
+//
+// Errors never carry the passphrase: URLs in them go through RedactURL.
+func DialContext(ctx context.Context, options SRTClientOptions) (*SRTClient, error) {
+	client, err := dialContext(ctx, options)
+	if err != nil {
+		return nil, scrubError(err, options.URL)
+	}
+	return client, nil
+}
+
+func dialContext(ctx context.Context, options SRTClientOptions) (*SRTClient, error) {
 	config, addr, mode, err := parseURL(options)
 	if err != nil {
 		return nil, err
 	}
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
 	switch mode {
 	case ModeCaller:
-		conn, err := gosrt.Dial("srt", addr, config)
+		conn, err := dialCaller(ctx, addr, config)
 		if err != nil {
-			return nil, fmt.Errorf("srt: dial %s: %w", addr, err)
+			return nil, err
 		}
-		client, err := DialWithConn(options, conn)
+		client, err := dialWithConn(ctx, options, conn)
 		if err != nil {
 			conn.Close()
 			return nil, err
 		}
 		return client, nil
 	case ModeListener:
-		return listen(options, config, addr)
+		return listen(ctx, options, config, addr)
 	}
 	return nil, fmt.Errorf("srt: mode %q is not supported, use caller or listener", mode)
+}
+
+// dialCaller runs the gosrt handshake, which takes no context, and
+// abandons it when ctx ends.
+func dialCaller(ctx context.Context, addr string, config gosrt.Config) (gosrt.Conn, error) {
+	if deadline, ok := ctx.Deadline(); ok {
+		if d := time.Until(deadline); d > 0 && d < config.ConnectionTimeout {
+			config.ConnectionTimeout = d
+		}
+	}
+	type result struct {
+		conn gosrt.Conn
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		conn, err := gosrt.Dial("srt", addr, config)
+		done <- result{conn, err}
+	}()
+	select {
+	case r := <-done:
+		if r.err != nil {
+			return nil, fmt.Errorf("srt: dial %s: %w", addr, r.err)
+		}
+		return r.conn, nil
+	case <-ctx.Done():
+		go func() {
+			if r := <-done; r.conn != nil {
+				r.conn.Close()
+			}
+		}()
+		return nil, fmt.Errorf("srt: dial %s: %w", addr, ctx.Err())
+	}
 }
 
 // DialWithConn reads the transport stream from a connection set up
@@ -187,6 +259,10 @@ func Dial(options SRTClientOptions) (*SRTClient, error) {
 // serves many publishers. On error the caller closes conn; on success
 // Close closes it.
 func DialWithConn(options SRTClientOptions, conn gosrt.Conn) (*SRTClient, error) {
+	return dialWithConn(context.Background(), options, conn)
+}
+
+func dialWithConn(ctx context.Context, options SRTClientOptions, conn gosrt.Conn) (*SRTClient, error) {
 	if options.ReadWriteTimeout <= 0 {
 		options.ReadWriteTimeout = 10 * time.Second
 	}
@@ -209,6 +285,10 @@ func DialWithConn(options SRTClientOptions, conn gosrt.Conn) (*SRTClient, error)
 	defer probe.Stop()
 	select {
 	case <-client.readyCh:
+	case <-ctx.Done():
+		client.shutdown()
+		client.wg.Wait()
+		return nil, fmt.Errorf("srt: probe: %w", ctx.Err())
 	case <-client.done:
 		// The peer left or the stream stalled before the codec data was
 		// complete: keep what is known.
@@ -226,7 +306,9 @@ func DialWithConn(options SRTClientOptions, conn gosrt.Conn) (*SRTClient, error)
 	}
 
 	client.mu.Lock()
-	codecs, err, timedOut := client.codecs, client.readErr, client.timedOut
+	// The codecs at the end of the probe: the first queued packets are
+	// theirs even if the stream changed since.
+	codecs, err, timedOut := client.probeCodecs, client.readErr, client.timedOut
 	client.mu.Unlock()
 	if len(codecs) == 0 {
 		client.shutdown()
@@ -241,13 +323,82 @@ func DialWithConn(options SRTClientOptions, conn gosrt.Conn) (*SRTClient, error)
 	return client, nil
 }
 
+// secretKeys are the URL query keys whose values RedactURL hides.
+var secretKeys = []string{"passphrase", "password", "pass", "token", "secret", "key"}
+
+var secretRe = regexp.MustCompile(`(?i)([?&](?:` + strings.Join(secretKeys, "|") + `)=)[^&#]*`)
+var userinfoRe = regexp.MustCompile(`^([a-zA-Z][a-zA-Z0-9+.-]*://[^/@:?#]*:)[^/@?#]*@`)
+
+// RedactURL hides the passphrase and other secret query values (and a
+// userinfo password) of an srt:// URL, for logs and errors. It works on
+// strings that do not parse as URLs too.
+func RedactURL(raw string) string {
+	raw = userinfoRe.ReplaceAllString(raw, "${1}xxxxx@")
+	return secretRe.ReplaceAllString(raw, "${1}xxxxx")
+}
+
+// scrubError replaces the URL and every secret value of it in the text of
+// err, which may come from net/url or gosrt.
+func scrubError(err error, raw string) error {
+	msg := err.Error()
+	clean := msg
+	if raw != "" {
+		clean = strings.ReplaceAll(clean, raw, RedactURL(raw))
+	}
+	if u, perr := url.Parse(raw); perr == nil {
+		q := u.Query()
+		for _, key := range secretKeys {
+			for k, vs := range q {
+				if !strings.EqualFold(k, key) {
+					continue
+				}
+				for _, v := range vs {
+					if v != "" {
+						clean = strings.ReplaceAll(clean, v, "xxxxx")
+					}
+				}
+			}
+		}
+		if p, ok := u.User.Password(); ok && p != "" {
+			clean = strings.ReplaceAll(clean, p, "xxxxx")
+		}
+	} else {
+		// Unparsable: hide whatever follows a secret key.
+		for _, m := range secretRe.FindAllString(raw, -1) {
+			if i := strings.IndexByte(m, '='); i >= 0 && i+1 < len(m) {
+				clean = strings.ReplaceAll(clean, m[i+1:], "xxxxx")
+			}
+		}
+	}
+	if clean == msg {
+		return err
+	}
+	return &redactedError{msg: clean, err: err}
+}
+
+// redactedError keeps errors.Is/As working on an error whose text was
+// cleaned.
+type redactedError struct {
+	msg string
+	err error
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.err }
+
 func parseURL(options SRTClientOptions) (config gosrt.Config, addr, mode string, err error) {
 	u, err := url.Parse(options.URL)
 	if err != nil {
+		// url.Error repeats the URL; keep only the reason.
+		var uerr *url.Error
+		if errors.As(err, &uerr) {
+			err = uerr.Err
+		}
+		err = fmt.Errorf("srt: invalid URL %s: %w", RedactURL(options.URL), err)
 		return
 	}
 	if u.Scheme != "srt" {
-		err = fmt.Errorf("srt: %q is not an srt:// URL", options.URL)
+		err = fmt.Errorf("srt: %s is not an srt:// URL", RedactURL(options.URL))
 		return
 	}
 	config = gosrt.DefaultConfig()
@@ -255,6 +406,7 @@ func parseURL(options SRTClientOptions) (config gosrt.Config, addr, mode string,
 		config.ConnectionTimeout = options.DialTimeout
 	}
 	if addr, err = config.UnmarshalURL(options.URL); err != nil {
+		err = fmt.Errorf("srt: %s: %w", RedactURL(options.URL), err)
 		return
 	}
 	mode = u.Query().Get("mode")
@@ -266,36 +418,45 @@ func parseURL(options SRTClientOptions) (config gosrt.Config, addr, mode string,
 	}
 	if mode == ModeCaller {
 		if _, _, err = net.SplitHostPort(addr); err != nil {
-			err = fmt.Errorf("srt: %s: %w", options.URL, err)
+			err = fmt.Errorf("srt: %s: %w", RedactURL(options.URL), err)
 			return
 		}
 	}
-	err = config.Validate()
+	if err = config.Validate(); err != nil {
+		err = fmt.Errorf("srt: %s: %w", RedactURL(options.URL), err)
+	}
 	return
 }
 
 // listen waits for the first caller that matches streamid and passphrase.
-// Later callers are rejected while the client runs.
-func listen(options SRTClientOptions, config gosrt.Config, addr string) (*SRTClient, error) {
+// Later callers are rejected while the client runs. Cancelling ctx or
+// DialTimeout closes the listener.
+func listen(ctx context.Context, options SRTClientOptions, config gosrt.Config, addr string) (*SRTClient, error) {
 	streamID, passphrase := config.StreamId, config.Passphrase
 	config.StreamId = ""
 	ln, err := gosrt.Listen("srt", addr, config)
 	if err != nil {
 		return nil, fmt.Errorf("srt: listen %s: %w", addr, err)
 	}
-	ctx := context.Background()
+	waitCtx := ctx
 	if options.DialTimeout > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, options.DialTimeout)
+		waitCtx, cancel = context.WithTimeout(ctx, options.DialTimeout)
 		defer cancel()
 	}
-	stop := context.AfterFunc(ctx, ln.Close)
+	noCaller := func() error {
+		if ctx.Err() != nil {
+			return fmt.Errorf("srt: listen %s: %w", addr, ctx.Err())
+		}
+		return fmt.Errorf("srt: no caller on %s within %v", addr, options.DialTimeout)
+	}
+	stop := context.AfterFunc(waitCtx, ln.Close)
 	var conn gosrt.Conn
 	for conn == nil {
 		req, err := ln.Accept2()
 		if err != nil {
-			if ctx.Err() != nil {
-				err = fmt.Errorf("srt: no caller on %s within %v", addr, options.DialTimeout)
+			if waitCtx.Err() != nil {
+				err = noCaller()
 			}
 			ln.Close()
 			return nil, err
@@ -303,11 +464,16 @@ func listen(options SRTClientOptions, config gosrt.Config, addr string) (*SRTCli
 		conn = accept(req, streamID, passphrase)
 	}
 	if !stop() {
-		// The timeout closed the listener, and with it conn.
+		// The context closed the listener, and with it conn.
 		conn.Close()
-		return nil, fmt.Errorf("srt: no caller on %s within %v", addr, options.DialTimeout)
+		return nil, noCaller()
 	}
-	client, err := DialWithConn(options, conn)
+	// The listener stays open while the client runs: closing a gosrt
+	// listener closes its connections. Close it if ctx ends during the
+	// probe.
+	stop = context.AfterFunc(ctx, ln.Close)
+	client, err := dialWithConn(ctx, options, conn)
+	stop()
 	if err != nil {
 		conn.Close()
 		ln.Close()
@@ -326,13 +492,18 @@ func listen(options SRTClientOptions, config gosrt.Config, addr string) (*SRTCli
 	return client, nil
 }
 
+// accept answers a caller. A stream id other than the one asked for is
+// rejected as not found (REJX_NOTFOUND, like an SRT server without that
+// stream); a caller without encryption when a passphrase is set, or with
+// encryption when none is, gets REJ_UNSECURE; a wrong passphrase gets
+// REJ_BADSECRET.
 func accept(req gosrt.ConnRequest, streamID, passphrase string) gosrt.Conn {
 	if streamID != "" && req.StreamId() != streamID {
-		req.Reject(gosrt.REJ_BADSECRET)
+		req.Reject(gosrt.REJX_NOTFOUND)
 		return nil
 	}
 	if req.IsEncrypted() != (passphrase != "") {
-		req.Reject(gosrt.REJ_BADSECRET)
+		req.Reject(gosrt.REJ_UNSECURE)
 		return nil
 	}
 	if passphrase != "" {
@@ -434,16 +605,19 @@ func (client *SRTClient) readLoop() {
 		n, err := client.conn.Read(buf)
 		if n > 0 {
 			client.watchdog.Reset(client.options.ReadWriteTimeout)
-			out, update := client.handle(buf[:n])
-			if update {
-				client.signal(SignalCodecUpdate)
-			}
-			for _, pkt := range out {
+			out, updateAt := client.handle(buf[:n])
+			for i, pkt := range out {
+				if i == updateAt {
+					client.signal(SignalCodecUpdate)
+				}
 				select {
 				case client.OutgoingPacketQueue <- pkt:
 				case <-client.done:
 					return
 				}
+			}
+			if updateAt >= len(out) {
+				client.signal(SignalCodecUpdate)
 			}
 		}
 		if err != nil {
@@ -463,9 +637,13 @@ func (client *SRTClient) readLoop() {
 	}
 }
 
-// handle demuxes one read. It returns the packets to queue and whether the
-// codec data changed.
-func (client *SRTClient) handle(b []byte) (out []*av.Packet, update bool) {
+// handle demuxes one read. It returns the packets to queue and, when the
+// codec data changed, the index in out of the first packet after the
+// change (len(out) when none follows), else -1. readLoop sends
+// SignalCodecUpdate right before that packet.
+func (client *SRTClient) handle(b []byte) (out []*av.Packet, updateAt int) {
+	updateAt = -1
+	update := false
 	client.pending = append(client.pending, b...)
 	data := client.pending
 	// Resynchronize on the TS sync byte.
@@ -508,7 +686,9 @@ func (client *SRTClient) handle(b []byte) (out []*av.Packet, update bool) {
 		}
 		p, changed := client.convert(t, pkt)
 		if changed && client.ready {
-			update = true
+			if !update {
+				update, updateAt = true, len(out)
+			}
 		}
 		if p == nil {
 			continue
@@ -528,7 +708,7 @@ func (client *SRTClient) handle(b []byte) (out []*av.Packet, update bool) {
 	if update {
 		client.rebuildCodecs()
 	}
-	return out, update
+	return out, updateAt
 }
 
 // pickTracks takes the first H.264/H.265 and the first AAC stream.
@@ -593,6 +773,7 @@ func (client *SRTClient) finishProbe() (out []*av.Packet) {
 		out = append(out, p)
 	}
 	client.waiting = nil
+	client.probeCodecs = append([]av.CodecData(nil), client.codecs...)
 	close(client.readyCh)
 	return out
 }

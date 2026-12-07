@@ -2,7 +2,9 @@ package srt
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -276,12 +278,16 @@ func muxH264(t *testing.T, w io.Writer, sps, pps []byte, start time.Duration, fr
 	}
 }
 
+var (
+	codecSPS1 = []byte{0x67, 0x42, 0xc0, 0x1e, 0xd9, 0x00, 0xa0, 0x3d, 0xa1, 0x00, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x03, 0x00, 0x32, 0x0f, 0x16, 0x2e, 0x48}
+	codecPPS1 = []byte{0x68, 0xcb, 0x83, 0xcb, 0x20}
+	codecSPS2 = []byte{0x67, 0x42, 0xc0, 0x1f, 0xda, 0x01, 0x40, 0x16, 0xec, 0x04, 0x40, 0x00, 0x00, 0x03, 0x00, 0x40, 0x00, 0x00, 0x0c, 0x83, 0xc6, 0x0c, 0xa8}
+	codecPPS2 = []byte{0x68, 0xce, 0x0f, 0xc8}
+)
+
 // New in-band SPS/PPS raise SignalCodecUpdate and change Streams.
 func TestCodecUpdate(t *testing.T) {
-	sps1 := []byte{0x67, 0x42, 0xc0, 0x1e, 0xd9, 0x00, 0xa0, 0x3d, 0xa1, 0x00, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x03, 0x00, 0x32, 0x0f, 0x16, 0x2e, 0x48}
-	pps1 := []byte{0x68, 0xcb, 0x83, 0xcb, 0x20}
-	sps2 := []byte{0x67, 0x42, 0xc0, 0x1f, 0xda, 0x01, 0x40, 0x16, 0xec, 0x04, 0x40, 0x00, 0x00, 0x03, 0x00, 0x40, 0x00, 0x00, 0x0c, 0x83, 0xc6, 0x0c, 0xa8}
-	pps2 := []byte{0x68, 0xce, 0x0f, 0xc8}
+	sps1, pps1, sps2, pps2 := codecSPS1, codecPPS1, codecSPS2, codecPPS2
 	var buf bytes.Buffer
 	muxH264(t, &buf, sps1, pps1, 0, 10)
 	muxH264(t, &buf, sps2, pps2, 400*time.Millisecond, 10)
@@ -366,5 +372,163 @@ func TestClose(t *testing.T) {
 	}
 	if !errors.Is(err, ErrClosed) {
 		t.Fatalf("err %v, want ErrClosed", err)
+	}
+}
+
+func TestRedactURL(t *testing.T) {
+	for in, want := range map[string]string{
+		"srt://host:9000?passphrase=secret123456&latency=200":      "srt://host:9000?passphrase=xxxxx&latency=200",
+		"srt://host:9000?streamid=a&PassPhrase=secret123456":       "srt://host:9000?streamid=a&PassPhrase=xxxxx",
+		"srt://user:pw123456@host:9000?token=abcdefgh&pbkeylen=16": "srt://user:xxxxx@host:9000?token=xxxxx&pbkeylen=16",
+		"srt://host:9000?streamid=read:cam1":                       "srt://host:9000?streamid=read:cam1",
+	} {
+		if got := RedactURL(in); got != want {
+			t.Errorf("RedactURL(%s) = %s, want %s", in, got, want)
+		}
+	}
+}
+
+// No error of Dial carries the passphrase.
+func TestDialErrorRedacted(t *testing.T) {
+	const secret = "secret123456"
+	for _, u := range []string{
+		"srt://host?passphrase=" + secret,                           // no port (SplitHostPort)
+		"rtsp://host:9000?passphrase=" + secret,                     // wrong scheme
+		"srt://host:9000?passphrase=" + secret + "&x=%zz",           // bad escape
+		"srt://host:9000 ?passphrase=" + secret,                     // unparsable
+		"srt://host:9000?passphrase=" + secret + "&mode=rendezvous", // unsupported mode
+		"srt://host:9000?passphrase=" + secret + "&pbkeylen=7",      // invalid config
+		"srt://127.0.0.1:1?passphrase=" + secret + "&conntimeo=200", // nobody there
+	} {
+		_, err := Dial(SRTClientOptions{URL: u})
+		if err == nil {
+			t.Errorf("%s: no error", RedactURL(u))
+			continue
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("error leaks the passphrase: %v", err)
+		}
+	}
+}
+
+// Cancelling the context ends a listener without DialTimeout and frees
+// the port.
+func TestDialContextListener(t *testing.T) {
+	addr := fmt.Sprintf("127.0.0.1:%d", freeUDPPort(t))
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(200*time.Millisecond, cancel)
+	start := time.Now()
+	_, err := DialContext(ctx, SRTClientOptions{URL: "srt://" + addr + "?mode=listener"})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err %v, want context.Canceled", err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("returned after %v", d)
+	}
+	ln, err := gosrt.Listen("srt", addr, gosrt.DefaultConfig())
+	if err != nil {
+		t.Fatalf("port still taken: %v", err)
+	}
+	ln.Close()
+}
+
+// A caller dial ends at the context deadline, before gosrt's handshake
+// timeout.
+func TestDialContextCaller(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := DialContext(ctx, SRTClientOptions{URL: fmt.Sprintf("srt://127.0.0.1:%d", freeUDPPort(t))})
+	if err == nil {
+		t.Fatal("no error")
+	}
+	if d := time.Since(start); d > 1500*time.Millisecond {
+		t.Fatalf("returned after %v: %v", d, err)
+	}
+}
+
+// The context also bounds the wait for codec data.
+func TestDialContextProbe(t *testing.T) {
+	ln, err := gosrt.Listen("srt", "127.0.0.1:0", gosrt.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		req, err := ln.Accept2()
+		if err == nil {
+			req.Accept() // and send nothing
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = DialContext(ctx, SRTClientOptions{URL: "srt://" + ln.Addr().String(), ReadWriteTimeout: 10 * time.Second})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err %v, want context.DeadlineExceeded", err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("returned after %v", d)
+	}
+}
+
+// SignalCodecUpdate never comes after a packet with the new parameter
+// sets, for a reader that checks Signals before using a packet.
+func TestCodecUpdateOrder(t *testing.T) {
+	var first, second bytes.Buffer
+	muxH264(t, &first, codecSPS1, codecPPS1, 0, 10)
+	muxH264(t, &second, codecSPS2, codecPPS2, 400*time.Millisecond, 10)
+	// Two reads: the first ends the probe; the second holds the last old
+	// frame, the change and the new frames.
+	conn := newFakeConn(nil, 1, false)
+	conn.chunks = [][]byte{first.Bytes(), second.Bytes()}
+	c, err := DialWithConn(SRTClientOptions{}, conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var before, after int
+	updated, stopped := false, false
+	take := func(pkt *av.Packet) {
+		// Two channels: a signal sent before this packet was queued is
+		// waiting already; take it first.
+		for pending := true; pending; {
+			select {
+			case sig := <-c.Signals:
+				if sig == SignalCodecUpdate {
+					updated = true
+				} else {
+					stopped = true
+				}
+			default:
+				pending = false
+			}
+		}
+		if !updated && pkt.Time >= 400*time.Millisecond {
+			t.Fatalf("packet at %v before the codec update", pkt.Time)
+		}
+		if updated {
+			after++
+		} else {
+			before++
+		}
+	}
+	for !stopped {
+		select {
+		case sig := <-c.Signals:
+			if sig == SignalCodecUpdate {
+				updated = true
+			} else {
+				stopped = true
+			}
+		case pkt := <-c.OutgoingPacketQueue:
+			take(pkt)
+		}
+	}
+	for len(c.OutgoingPacketQueue) > 0 {
+		take(<-c.OutgoingPacketQueue)
+	}
+	if !updated || before+after != 19 {
+		t.Fatalf("updated %v, %d packets before, %d after", updated, before, after)
 	}
 }

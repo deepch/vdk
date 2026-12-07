@@ -251,7 +251,7 @@ vdk
 | `format/webrtcv4` | **recommended WebRTC muxer** | browsers, pion/webrtc v4, H.264/H.265/Opus/G.711 |
 | `format/whip` | new | WHIP ingest (RFC 9725) as an `http.Handler`: OBS, browsers or gstreamer publish H.264 with Opus/G.711; each session is an `av.Demuxer` |
 | `format/whep` | new | WHEP playback as an `http.Handler`: POST an SDP offer, 201 with the answer and a `Location`, DELETE to hang up; H.264, G.711, Opus; Bearer token |
-| `format/srt` | new | MPEG-TS over SRT (caller or listener, passphrase, stream id) on [datarhei/gosrt](https://github.com/datarhei/gosrt): H.264, H.265, AAC; rtspv2-style `Dial`, packet queue and signals, or `avutil.Open("srt://...")` |
+| `format/srt` | new | MPEG-TS over SRT (caller or listener, passphrase, stream id) on [datarhei/gosrt](https://github.com/datarhei/gosrt): H.264, H.265, AAC; rtspv2-style `Dial`/`DialContext`, packet queue and signals, `relay.DialSRT` for `av/relay`, or `avutil.Open("srt://...")` |
 | `format/mp4` | stable | MP4 files (H.264, AAC, G.711 A-law/µ-law as `alaw`/`ulaw`) |
 | `format/fmp4` | stable | fragmented MP4 (H.264, H.265, AAC, Opus, G.711): MSE players, HLS, LL-HLS parts; browsers do not play G.711, so `format/hls` leaves it out |
 | `format/hls` | stable | live HLS / LL-HLS from any packet source, as an `http.Handler` |
