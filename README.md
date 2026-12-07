@@ -1,6 +1,6 @@
-# vdk — Video Developer Kit
+# vdk — Video Development Kit
 
-vdk (Video Developer Kit) is a Go library of pure-Go building blocks for
+vdk (Video Development Kit) is a Go library of pure-Go building blocks for
 video streaming servers: RTSP, RTMP and DVRIP clients, MP4, fMP4, MPEG-TS,
 FLV and Matroska (MKV) containers, a WebRTC muxer, H.264,
 H.265, AAC and Opus parsers, and a GOP-aware fan-out queue. No cgo is
