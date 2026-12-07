@@ -23,7 +23,7 @@ jobs:
       - name: Build (without cgo)
         run: CGO_ENABLED=0 go build $(go list ./... | grep -v -e /cgo/ -e /format/webrtc$)
       - name: Tests of the maintained packages
-        run: go test -race ./av/relay/... ./av/pubsub/... ./codec/... ./format/rtsp/... ./format/fmp4/... ./format/hls/... ./format/ts/... ./format/flv/... ./format/rtmp/... ./format/mkv/... ./format/dvrip/... ./format/webrtcv4/... ./format/whip/...
+        run: go test -race ./av/relay/... ./av/pubsub/... ./codec/... ./format/rtsp/... ./format/fmp4/... ./format/hls/... ./format/ts/... ./format/flv/... ./format/rtmp/... ./format/mp4/... ./format/mp4f/... ./format/mkv/... ./format/dvrip/... ./format/webrtcv4/... ./format/whip/...
       # The examples run for real against local media and fake cameras
       # (example/internal/testmedia); rtsp-snapshot and ffmpeg-transcode
       # use the ffmpeg installed above. The cgo/ffmpeg examples need

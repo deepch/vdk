@@ -492,8 +492,8 @@ flowchart LR
 to `avutil.DefaultHandlers`. `avutil.Open` picks a handler by URL scheme,
 file extension or by probing the first bytes; `avutil.Create` by
 extension. Handlers also list the codecs a container can hold
-(`mp4.CodecTypes`), which is how a program knows to drop G.711 before
-writing MP4.
+(`mp4.CodecTypes`), which is how a program knows to drop H.265 or Opus
+before writing MP4.
 
 ## Concurrency rules
 

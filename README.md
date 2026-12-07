@@ -246,18 +246,18 @@ vdk
 | `format/rtsp` | **recommended RTSP client** | whole access units, H.264/H.265/AAC/G.711/Opus/MPEG-TS, TCP, UDP, RTSPS |
 | `format/webrtcv4` | **recommended WebRTC muxer** | browsers, pion/webrtc v4, H.264/H.265/Opus/G.711 |
 | `format/whip` | new | WHIP ingest (RFC 9725) as an `http.Handler`: OBS, browsers or gstreamer publish H.264 with Opus/G.711; each session is an `av.Demuxer` |
-| `format/mp4` | stable | MP4 files (H.264, AAC) |
-| `format/fmp4` | stable | fragmented MP4 (H.264, H.265, AAC, Opus): MSE players, HLS, LL-HLS parts |
+| `format/mp4` | stable | MP4 files (H.264, AAC, G.711 A-law/µ-law as `alaw`/`ulaw`) |
+| `format/fmp4` | stable | fragmented MP4 (H.264, H.265, AAC, Opus, G.711): MSE players, HLS, LL-HLS parts; browsers do not play G.711, so `format/hls` leaves it out |
 | `format/hls` | stable | live HLS / LL-HLS from any packet source, as an `http.Handler` |
 | `format/ts` | stable | MPEG-TS files, TS demuxing |
-| `format/flv`, `format/rtmp` | stable | RTMP ingest and publish; `rtmps://`; H.265 as Enhanced RTMP (`hvc1`), as YouTube and ffmpeg expect |
+| `format/flv`, `format/rtmp` | stable | RTMP ingest and publish; `rtmps://`; H.264, H.265 as Enhanced RTMP (`hvc1`, as YouTube and ffmpeg expect), AAC, G.711 A-law/µ-law |
 | `format/mkv` | stable | Matroska read and write: H.264, H.265, AAC, G.711 A-law/µ-law, PCM, Opus; files with Cues and duration, or a live stream to any `io.Writer`; `.webm` read only |
 | `format/dvrip` | stable | DVRIP (Xiongmai) cameras: `dvrip://` URLs, H.264/H.265 and G.711 A-law, `Client.Record` to Matroska |
 | `format/aac` | stable | raw ADTS AAC |
 | `format/rtspv2` | legacy | channel-based RTSP client used by older projects; replay and proxy modes |
 | `format/webrtcv3` | legacy | pion v3 muxer; depends on `pion/dtls/v2`, which has unfixed advisories. Move to `webrtcv4` |
 | `format/webrtc` | legacy | first WebRTC muxer |
-| `format/mp4f`, `format/mp4m`, `format/mse`, `format/nvr`, `format/raw` | special-purpose | fMP4 writers used by RTSPtoWeb, MSE over HTTP, NVR storage, raw dumps |
+| `format/mp4f`, `format/mp4m`, `format/mse`, `format/nvr`, `format/raw` | special-purpose | fMP4 writers used by RTSPtoWeb, MSE over HTTP, NVR storage, raw dumps; `mp4f` writes G.711 only after `SetG711(true)` |
 | `cgo/ffmpeg`, `av/transcode` | optional | decoding and audio transcoding; needs ffmpeg headers and cgo |
 
 ## Projects built on vdk

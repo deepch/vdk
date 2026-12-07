@@ -1,6 +1,6 @@
 # rtsp-to-http-flv
 
-`rtsp-to-http-flv` serves an RTSP camera as HTTP-FLV: one long HTTP response per viewer carrying FLV tags as they arrive. flv.js and mpegts.js play it in a browser with about a second of latency; VLC, ffplay and OBS open the URL directly.
+`rtsp-to-http-flv` serves an RTSP camera as HTTP-FLV: one long HTTP response per viewer carrying FLV tags as they arrive. flv.js and mpegts.js play it in a browser with about a second of latency; VLC, ffplay and OBS open the URL directly. G.711 camera audio is dropped unless `-g711` is given: ffplay and VLC play it, but flv.js stops on it.
 
 One RTSP session feeds a pubsub queue that keeps the newest GOP, so every viewer starts at a key frame without waiting.
 
@@ -16,7 +16,9 @@ ffplay http://localhost:8080/live.flv      # or open http://localhost:8080
 ## Flags
 
 ```
-usage: rtsp-to-http-flv [-listen :8080] rtsp://...
+usage: rtsp-to-http-flv [-listen :8080] [-g711] rtsp://...
+  -g711
+    	keep G.711 audio (ffplay, VLC; not flv.js)
   -listen string
     	HTTP address (default "127.0.0.1:8080")
 ```

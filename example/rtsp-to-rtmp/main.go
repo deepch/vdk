@@ -1,10 +1,12 @@
 // Command rtsp-to-rtmp restreams an RTSP camera to an RTMP server: YouTube
 // Live, Twitch, nginx-rtmp, SRS, MediaMTX or the rtmp-server example.
-// Video is copied, not re-encoded; H.265 goes out as Enhanced RTMP. FLV has
-// no G.711 or Opus, so such audio is dropped (see ffmpeg-transcode to turn
-// it into AAC).
+// Video is copied, not re-encoded; H.265 goes out as Enhanced RTMP. Opus
+// audio is dropped (FLV has no Opus), and so is G.711 unless -g711 is
+// given: YouTube and Twitch expect AAC (see ffmpeg-transcode to turn it
+// into AAC), while ffmpeg and the rtmp-server example take G.711 as it is.
 //
 //	go run ./example/rtsp-to-rtmp rtsp://192.168.1.10/stream rtmp://a.rtmp.youtube.com/live2/KEY
+//	go run ./example/rtsp-to-rtmp -g711 rtsp://192.168.1.10/stream rtmp://localhost/live/cam
 package main
 
 import (
@@ -23,9 +25,11 @@ import (
 	"github.com/deepch/vdk/format/rtsp"
 )
 
+var g711 = flag.Bool("g711", false, "send G.711 audio too (not for YouTube or Twitch)")
+
 func main() {
 	flag.Usage = func() {
-		fmt.Fprintln(flag.CommandLine.Output(), "usage: rtsp-to-rtmp rtsp://camera rtmp://server/app/stream")
+		fmt.Fprintln(flag.CommandLine.Output(), "usage: rtsp-to-rtmp [-g711] rtsp://camera rtmp://server/app/stream")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -55,11 +59,14 @@ func run(ctx context.Context, from, to string) error {
 	var codecs []av.CodecData
 	for i, s := range streams {
 		idx[i] = -1
-		if slices.Contains(rtmp.CodecTypes, s.Type()) {
+		switch t := s.Type(); {
+		case (t == av.PCM_ALAW || t == av.PCM_MULAW) && !*g711:
+			log.Printf("track %d: %v dropped (use -g711 to send it)", i, t)
+		case slices.Contains(rtmp.CodecTypes, t):
 			idx[i] = int8(len(codecs))
 			codecs = append(codecs, s)
-		} else {
-			log.Printf("track %d: %v cannot be sent over RTMP, dropped", i, s.Type())
+		default:
+			log.Printf("track %d: %v cannot be sent over RTMP, dropped", i, t)
 		}
 	}
 

@@ -2,7 +2,7 @@
 
 `file-remux` converts between containers without re-encoding, like ffmpeg -i in -c copy out: the extensions pick the formats. Tracks the output cannot hold are dropped with a message; -vn and -an drop all video or audio.
 
-Inputs: .mp4 .ts .flv .mkv .webm .aac and rtsp:// rtmp:// dvrip:// URLs. Outputs: .mp4 (H.264, AAC), .ts (H.264, H.265, AAC), .flv (H.264, H.265, AAC), .mkv (H.264, H.265, AAC, G.711, PCM, Opus), .aac (AAC).
+Inputs: .mp4 .ts .flv .mkv .webm .aac and rtsp:// rtmp:// dvrip:// URLs. Outputs: .mp4 (H.264, AAC, G.711), .ts (H.264, H.265, AAC), .flv (H.264, H.265, AAC, G.711), .mkv (H.264, H.265, AAC, G.711, PCM, Opus), .aac (AAC).
 
 ## Run
 

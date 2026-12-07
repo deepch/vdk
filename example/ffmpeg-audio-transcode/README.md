@@ -1,6 +1,6 @@
 # ffmpeg-audio-transcode
 
-`ffmpeg-audio-transcode` converts audio in-process with the cgo FFmpeg bindings (cgo/ffmpeg) and av/transcode, while video is copied: e.g. the G.711 track of a camera becomes AAC so the stream fits MP4, FLV and RTMP. transcode.Demuxer wraps the source and does the work inside ReadPacket.
+`ffmpeg-audio-transcode` converts audio in-process with the cgo FFmpeg bindings (cgo/ffmpeg) and av/transcode, while video is copied: e.g. the G.711 track of a camera becomes AAC so that browsers (MSE, HLS, flv.js) and services such as YouTube play the sound. transcode.Demuxer wraps the source and does the work inside ReadPacket.
 
 It needs cgo, the FFmpeg development libraries that cgo/ffmpeg targets (they include libavresample, which FFmpeg removed in version 5) and the ffmpeg build tag.
 

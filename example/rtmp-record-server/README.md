@@ -18,7 +18,7 @@ usage: rtmp-record-server [-listen :1935] [-dir recordings] [-format mkv] [-time
   -dir string
     	output directory (default "recordings")
   -format string
-    	container: mkv, flv, mp4 (H.264/AAC only) or ts (default "mkv")
+    	container: mkv, flv, mp4 (H.264, AAC, G.711 only) or ts (default "mkv")
   -listen string
     	RTMP address (default ":1935")
   -timeout duration

@@ -1,7 +1,8 @@
 // Command rtsp-to-http-flv serves an RTSP camera as HTTP-FLV: one long HTTP
 // response per viewer carrying FLV tags as they arrive. flv.js and mpegts.js
 // play it in a browser with about a second of latency; VLC, ffplay and OBS
-// open the URL directly.
+// open the URL directly. G.711 camera audio is dropped unless -g711 is
+// given: ffplay and VLC play it, but flv.js stops on it.
 //
 // One RTSP session feeds a pubsub queue that keeps the newest GOP, so every
 // viewer starts at a key frame without waiting.
@@ -31,10 +32,12 @@ import (
 	"github.com/deepch/vdk/format/rtsp"
 )
 
+var g711 = flag.Bool("g711", false, "keep G.711 audio (ffplay, VLC; not flv.js)")
+
 func main() {
 	listen := flag.String("listen", "127.0.0.1:8080", "HTTP address")
 	flag.Usage = func() {
-		fmt.Fprintln(flag.CommandLine.Output(), "usage: rtsp-to-http-flv [-listen :8080] rtsp://...")
+		fmt.Fprintln(flag.CommandLine.Output(), "usage: rtsp-to-http-flv [-listen :8080] [-g711] rtsp://...")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -65,16 +68,19 @@ func run(ctx context.Context, url string, ln net.Listener) error {
 	if err != nil {
 		return err
 	}
-	// FLV carries H.264, H.265 (Enhanced RTMP) and AAC.
+	// FLV carries H.264, H.265 (Enhanced RTMP), AAC and G.711.
 	idx := make([]int8, len(streams))
 	var codecs []av.CodecData
 	for i, s := range streams {
 		idx[i] = -1
-		if slices.Contains(flv.CodecTypes, s.Type()) {
+		switch t := s.Type(); {
+		case (t == av.PCM_ALAW || t == av.PCM_MULAW) && !*g711:
+			log.Printf("track %d: %v dropped, browser players do not play it (use -g711 to keep it)", i, t)
+		case slices.Contains(flv.CodecTypes, t):
 			idx[i] = int8(len(codecs))
 			codecs = append(codecs, s)
-		} else {
-			log.Printf("track %d: %v is not supported in FLV, dropped", i, s.Type())
+		default:
+			log.Printf("track %d: %v is not supported in FLV, dropped", i, t)
 		}
 	}
 

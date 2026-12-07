@@ -1,6 +1,6 @@
 # rtsp-to-rtmp
 
-`rtsp-to-rtmp` restreams an RTSP camera to an RTMP server: YouTube Live, Twitch, nginx-rtmp, SRS, MediaMTX or the rtmp-server example. Video is copied, not re-encoded; H.265 goes out as Enhanced RTMP. FLV has no G.711 or Opus, so such audio is dropped (see ffmpeg-transcode to turn it into AAC).
+`rtsp-to-rtmp` restreams an RTSP camera to an RTMP server: YouTube Live, Twitch, nginx-rtmp, SRS, MediaMTX or the rtmp-server example. Video is copied, not re-encoded; H.265 goes out as Enhanced RTMP. Opus audio is dropped (FLV has no Opus), and so is G.711 unless `-g711` is given: YouTube and Twitch expect AAC (see [ffmpeg-transcode](../ffmpeg-transcode) to turn G.711 into AAC), while ffmpeg and the [rtmp-server](../rtmp-server) example take G.711 as it is.
 
 ## Run
 
@@ -13,7 +13,9 @@ go run ./example/rtsp-to-rtmp rtsp://192.168.1.10/stream rtmp://a.rtmp.youtube.c
 ## Flags
 
 ```
-usage: rtsp-to-rtmp rtsp://camera rtmp://server/app/stream
+usage: rtsp-to-rtmp [-g711] rtsp://camera rtmp://server/app/stream
+  -g711
+    	send G.711 audio too (not for YouTube or Twitch)
 ```
 
 ## Example
