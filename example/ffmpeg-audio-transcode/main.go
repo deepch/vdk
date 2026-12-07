@@ -6,9 +6,8 @@
 // flv.js) and services such as YouTube play the sound. transcode.Demuxer wraps the source and does the work inside
 // ReadPacket.
 //
-// It needs cgo, the FFmpeg development libraries that cgo/ffmpeg targets
-// (they include libavresample, which FFmpeg removed in version 5) and the
-// ffmpeg build tag:
+// It needs cgo, pkg-config, the FFmpeg development libraries (FFmpeg 4.0
+// or newer, see cgo/ffmpeg) and the ffmpeg build tag:
 //
 //	go run -tags ffmpeg ./example/ffmpeg-audio-transcode camera.mkv camera.mp4
 //	go run -tags ffmpeg ./example/ffmpeg-audio-transcode rtsp://cam/stream rtmp://localhost/live/cam

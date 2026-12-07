@@ -12,9 +12,9 @@ import (
 
 // Parameter sets of a 1280x720 libx265 clip.
 var (
-	testVPS, _ = hex.DecodeString("40010c01ffff01600000030090000003000003005dba0240")
-	testSPS, _ = hex.DecodeString("42010101600000030090000003000003005da00280802d165ba924caf0168080000003008000000c84")
-	testPPS, _ = hex.DecodeString("4401c172b44240")
+	hevcVPS, _ = hex.DecodeString("40010c01ffff01600000030090000003000003005dba0240")
+	hevcSPS, _ = hex.DecodeString("42010101600000030090000003000003005da00280802d165ba924caf0168080000003008000000c84")
+	hevcPPS, _ = hex.DecodeString("4401c172b44240")
 )
 
 // TestAddVideoCodecWait: without usable parameter sets in the SDP the
@@ -39,9 +39,9 @@ func TestAddVideoCodecWait(t *testing.T) {
 				t.Fatalf("WaitCodec %v, codec data %v", c.WaitCodec, c.CodecData)
 			}
 			if tc.typ == av.H265 {
-				c.CodecUpdateVPS(testVPS)
-				c.CodecUpdateSPS(testSPS)
-				c.CodecUpdatePPS(testPPS)
+				c.CodecUpdateVPS(hevcVPS)
+				c.CodecUpdateSPS(hevcSPS)
+				c.CodecUpdatePPS(hevcPPS)
 				if cd, ok := c.CodecData[0].(h265parser.CodecData); !ok || cd.Width() != 1280 {
 					t.Fatalf("after update: %#v", c.CodecData[0])
 				}

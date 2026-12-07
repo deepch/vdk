@@ -315,6 +315,11 @@ type SPSInfo struct {
 	FPS    uint
 }
 
+// RemoveH264orH265EmulationBytes converts a NAL unit (or a part of one) to
+// its Raw Byte Sequence Payload (RBSP): it drops the emulation prevention
+// byte 0x03 of every 0x000003 sequence, which encoders insert so that the
+// payload never looks like a start code. Exp-Golomb and bit readers need
+// the RBSP. The result is a new slice; b is not changed.
 func RemoveH264orH265EmulationBytes(b []byte) []byte {
 	j := 0
 	r := make([]byte, len(b))
@@ -333,9 +338,14 @@ func RemoveH264orH265EmulationBytes(b []byte) []byte {
 	}
 	return r[:j]
 }
-func ParseSPS(data []byte) (s SPSInfo, err error) {
-	data = RemoveH264orH265EmulationBytes(data)
-	r := &bits.GolombBitReader{R: bytes.NewReader(data)}
+
+// ParseSPS parses a sequence parameter set NAL unit, starting with its NAL
+// header byte (0x67), as SplitNALUs or an avcC record give it. The NAL
+// unit may hold emulation prevention bytes: ParseSPS converts it to RBSP
+// first.
+func ParseSPS(nalu []byte) (s SPSInfo, err error) {
+	rbsp := RemoveH264orH265EmulationBytes(nalu)
+	r := &bits.GolombBitReader{R: bytes.NewReader(rbsp)}
 
 	if _, err = r.ReadBits(8); err != nil {
 		return
@@ -886,14 +896,23 @@ const (
 	SLICE_I
 )
 
-func ParseSliceHeaderFromNALU(packet []byte) (sliceType SliceType, err error) {
+// sliceHeaderMaxLen covers the NAL header byte, first_mb_in_slice and
+// slice_type: two exp-Golomb codes of at most 65 bits each.
+const sliceHeaderMaxLen = 1 + 2*9
 
-	if len(packet) <= 1 {
+// ParseSliceHeaderFromNALU returns the slice_type of a coded slice NAL
+// unit (types 1, 2, 5 and 19), starting with its NAL header byte, as
+// SplitNALUs or an AVCC packet give it. The NAL unit may hold emulation
+// prevention bytes: the slice header is read from its RBSP. A NAL unit
+// that is already RBSP parses the same.
+func ParseSliceHeaderFromNALU(nalu []byte) (sliceType SliceType, err error) {
+
+	if len(nalu) <= 1 {
 		err = fmt.Errorf("h264parser: packet too short to parse slice header")
 		return
 	}
 
-	nal_unit_type := packet[0] & 0x1f
+	nal_unit_type := nalu[0] & 0x1f
 	switch nal_unit_type {
 	case 1, 2, 5, 19:
 		// slice_layer_without_partitioning_rbsp
@@ -904,7 +923,14 @@ func ParseSliceHeaderFromNALU(packet []byte) (sliceType SliceType, err error) {
 		return
 	}
 
-	r := &bits.GolombBitReader{R: bytes.NewReader(packet[1:])}
+	// Only the start of the slice is read: escaped, it is at most a third
+	// longer than its RBSP.
+	header := nalu[1:]
+	if n := sliceHeaderMaxLen * 3 / 2; len(header) > n {
+		header = header[:n]
+	}
+	rbsp := RemoveH264orH265EmulationBytes(header)
+	r := &bits.GolombBitReader{R: bytes.NewReader(rbsp)}
 
 	// first_mb_in_slice
 	if _, err = r.ReadExponentialGolombCode(); err != nil {

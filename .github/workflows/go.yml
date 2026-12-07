@@ -18,17 +18,63 @@ jobs:
           go-version-file: go.mod
       - name: ffmpeg for the decode checks
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
-      # cgo/ffmpeg needs FFmpeg headers; format/webrtc (pion v2) is legacy
-      # and no longer builds with the current pion modules.
+      # cgo/ffmpeg needs cgo and the FFmpeg headers (job ffmpeg below);
+      # format/webrtc (pion v2) is legacy and no longer builds with the
+      # current pion modules.
       - name: Build (without cgo)
         run: CGO_ENABLED=0 go build $(go list ./... | grep -v -e /cgo/ -e /format/webrtc$)
       - name: Tests of the maintained packages
-        run: go test -race ./av/relay/... ./av/pubsub/... ./codec/... ./format/rtsp/... ./format/fmp4/... ./format/hls/... ./format/ts/... ./format/flv/... ./format/rtmp/... ./format/mp4/... ./format/mp4f/... ./format/mse/... ./format/rtspv2/... ./format/webrtcv3/... ./format/mkv/... ./format/dvrip/... ./format/webrtcv4/... ./format/whip/... ./format/whep/...
+        run: go test -race ./av/relay/... ./av/pubsub/... ./codec/... ./format/rtsp/... ./format/rtspv2/... ./format/fmp4/... ./format/hls/... ./format/ts/... ./format/flv/... ./format/rtmp/... ./format/mp4/... ./format/mp4f/... ./format/mse/... ./format/webrtcv3/... ./format/mkv/... ./format/dvrip/... ./format/webrtcv4/... ./format/whip/... ./format/whep/...
       # The examples run for real against local media and fake cameras
       # (example/internal/testmedia); rtsp-snapshot and ffmpeg-transcode
       # use the ffmpeg installed above. The cgo/ffmpeg examples need
-      # -tags ffmpeg and are skipped here.
+      # -tags ffmpeg and run in job ffmpeg.
       - name: Build and vet the examples
         run: CGO_ENABLED=0 go build ./example/... && go vet ./example/...
       - name: Tests of the examples
         run: go test -race ./example/...
+
+  # cgo/ffmpeg and its examples against the FFmpeg of each distribution:
+  # 4.4 (Ubuntu 22.04), 5.1 (Debian 12), 6.1 (Ubuntu 24.04), 7.1
+  # (Debian 13).
+  ffmpeg:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:22.04", "debian:bookworm", "ubuntu:24.04", "debian:trixie"]
+    container: ${{ matrix.image }}
+    env:
+      GOFLAGS: -buildvcs=false
+    steps:
+      - name: FFmpeg development packages
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            ca-certificates git gcc libc6-dev pkg-config libavcodec-dev libavutil-dev libswresample-dev
+          pkg-config --modversion libavcodec libavutil libswresample
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Vet
+        run: go vet ./cgo/ffmpeg && go vet -tags ffmpeg ./example/ffmpeg-decode-jpeg ./example/ffmpeg-audio-transcode
+      - name: Tests of cgo/ffmpeg
+        run: go test -race ./cgo/ffmpeg ./av
+      - name: Tests of the cgo/ffmpeg examples
+        run: go test -race -tags ffmpeg ./example/ffmpeg-decode-jpeg ./example/ffmpeg-audio-transcode
+
+  # The newest FFmpeg, from Homebrew (9.1 in December 2026).
+  ffmpeg-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: FFmpeg
+        run: |
+          brew install pkg-config ffmpeg
+          pkg-config --modversion libavcodec
+      - name: Tests of cgo/ffmpeg
+        run: go test -race ./cgo/ffmpeg && go test -race -tags ffmpeg ./example/ffmpeg-decode-jpeg ./example/ffmpeg-audio-transcode

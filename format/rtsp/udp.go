@@ -33,6 +33,15 @@ type udpTransport struct {
 	once    sync.Once
 	wg      sync.WaitGroup
 	conns   []*net.UDPConn
+
+	mu   sync.Mutex
+	rtcp map[int]rtcpPeer // stream index → where its RTCP goes
+}
+
+// rtcpPeer is the RTCP socket of a stream and the server's RTCP port.
+type rtcpPeer struct {
+	conn *net.UDPConn
+	addr *net.UDPAddr
 }
 
 func newUDPTransport(server net.IP) *udpTransport {
@@ -76,6 +85,14 @@ func (t *udpTransport) start(i int, rtp, rtcp *net.UDPConn, serverRTP, serverRTC
 		rr := []byte{0x80, 201, 0, 1, 0, 0, 0, 0} // empty receiver report
 		rtcp.WriteToUDP(rr, &net.UDPAddr{IP: t.server, Port: serverRTCP})
 	}
+	if serverRTCP > 0 {
+		t.mu.Lock()
+		if t.rtcp == nil {
+			t.rtcp = map[int]rtcpPeer{}
+		}
+		t.rtcp[i] = rtcpPeer{conn: rtcp, addr: &net.UDPAddr{IP: t.server, Port: serverRTCP}}
+		t.mu.Unlock()
+	}
 	t.wg.Add(2)
 	go t.read(i, rtp, true)
 	go t.read(i, rtcp, false)
@@ -98,6 +115,23 @@ func (t *udpTransport) read(i int, c *net.UDPConn, isRTP bool) {
 			return
 		}
 	}
+}
+
+// writeRTCP sends an RTCP packet of stream i to the server's RTCP port.
+func (t *udpTransport) writeRTCP(i int, data []byte) error {
+	select {
+	case <-t.done:
+		return net.ErrClosed
+	default:
+	}
+	t.mu.Lock()
+	p, ok := t.rtcp[i]
+	t.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("rtsp: stream %d: server RTCP port unknown", i)
+	}
+	_, err := p.conn.WriteToUDP(data, p.addr)
+	return err
 }
 
 // fail reports that the RTSP connection broke.
