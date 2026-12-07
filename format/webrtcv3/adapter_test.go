@@ -101,10 +101,13 @@ func TestSafariOffer(t *testing.T) {
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
+		// ICE connected is not enough: until DTLS is up on both sides
+		// the packets are lost
 		m.mu.Lock()
 		status := m.status
 		m.mu.Unlock()
-		if status == webrtc.ICEConnectionStateConnected {
+		if status == webrtc.ICEConnectionStateConnected && m.pc.ConnectionState() == webrtc.PeerConnectionStateConnected &&
+			peer.ConnectionState() == webrtc.PeerConnectionStateConnected {
 			break
 		}
 		if time.Now().After(deadline) {
