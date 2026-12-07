@@ -9,6 +9,7 @@ import (
 	"github.com/deepch/vdk/av"
 	"github.com/deepch/vdk/codec/aacparser"
 	"github.com/deepch/vdk/codec/h264parser"
+	"github.com/deepch/vdk/codec/h265parser"
 	"github.com/deepch/vdk/codec/mjpeg"
 	"github.com/deepch/vdk/format/ts/tsio"
 	"github.com/deepch/vdk/utils/bits/pio"
@@ -115,7 +116,7 @@ func (self *Demuxer) initPMT(payload []byte) (err error) {
 		stream.pid = info.ElementaryPID
 		stream.streamType = info.StreamType
 		switch info.StreamType {
-		case tsio.ElementaryStreamTypeH264:
+		case tsio.ElementaryStreamTypeH264, tsio.ElementaryStreamTypeH265:
 			self.streams = append(self.streams, stream)
 		case tsio.ElementaryStreamTypeAdtsAAC:
 			self.streams = append(self.streams, stream)
@@ -174,6 +175,23 @@ func (self *Demuxer) Pop() (pkt av.Packet, streamType uint8, ok bool) {
 		streamType = self.streams[pkt.Idx].streamType
 	}
 	return pkt, streamType, true
+}
+
+// FedStreams returns the TS stream type (tsio.ElementaryStreamType*) and
+// the codec data known so far of each stream of the program, in the order
+// of the Idx of the packets Pop returns, without reading more input. A
+// codec data is nil until its stream carried enough to build it. ok is
+// false until the PMT arrived. Use it with Feed; Streams reads from the
+// reader given to NewDemuxer.
+func (self *Demuxer) FedStreams() (types []uint8, codecs []av.CodecData, ok bool) {
+	if self.pmt == nil {
+		return
+	}
+	for _, stream := range self.streams {
+		types = append(types, stream.streamType)
+		codecs = append(codecs, stream.CodecData)
+	}
+	return types, codecs, true
 }
 
 func (self *Demuxer) handleTS() (err error) {
@@ -342,6 +360,52 @@ func (self *Stream) payloadEnd() (n int, err error) {
 
 		if self.CodecData == nil && len(sps) > 0 && len(pps) > 0 {
 			if self.CodecData, err = h264parser.NewCodecDataFromSPSAndPPS(sps, pps); err != nil {
+				return
+			}
+		}
+
+	case tsio.ElementaryStreamTypeH265:
+		// One PES packet is one access unit: it becomes one packet with
+		// all its VCL NAL units, or the whole PES payload in AnnexB mode.
+		nalus, _ := h265parser.SplitNALUs(payload)
+		var vps, sps, pps []byte
+		var vcl [][]byte
+		size := 0
+		for _, nalu := range nalus {
+			if len(nalu) < 2 {
+				continue
+			}
+			switch naltype := (nalu[0] >> 1) & 0x3f; {
+			case naltype == h265parser.NAL_UNIT_VPS:
+				vps = nalu
+			case naltype == h265parser.NAL_UNIT_SPS:
+				sps = nalu
+			case naltype == h265parser.NAL_UNIT_PPS:
+				pps = nalu
+			case naltype < 32:
+				vcl = append(vcl, nalu)
+				size += 4 + len(nalu)
+			}
+		}
+
+		if self.demuxer.AnnexB {
+			b := make([]byte, 4+len(payload))
+			pio.PutU32BE(b[0:4], uint32(len(payload)))
+			copy(b[4:], payload)
+			self.addPacket(b, time.Duration(0), 0)
+			n++
+		} else if len(vcl) > 0 {
+			b := make([]byte, 0, size)
+			for _, nalu := range vcl {
+				b = append(b, byte(len(nalu)>>24), byte(len(nalu)>>16), byte(len(nalu)>>8), byte(len(nalu)))
+				b = append(b, nalu...)
+			}
+			self.addPacket(b, time.Duration(0), 0)
+			n++
+		}
+
+		if self.CodecData == nil && len(vps) > 0 && len(sps) > 0 && len(pps) > 0 {
+			if self.CodecData, err = h265parser.NewCodecDataFromVPSAndSPSAndPPS(vps, sps, pps); err != nil {
 				return
 			}
 		}
