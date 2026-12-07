@@ -69,73 +69,82 @@ func TestPublishToFFmpeg(t *testing.T) {
 			if len(codecs) != 2 {
 				t.Fatalf("codecs %v", codecs)
 			}
-			url := fmt.Sprintf("rtmp://127.0.0.1:%d/live/test", freePort(t))
-			out := filepath.Join(t.TempDir(), "out.flv")
-			srv := exec.Command("ffmpeg", "-v", "error", "-listen", "1", "-timeout", "10", "-f", "flv", "-i", url, "-c", "copy", out)
-			var stderr bytes.Buffer
-			srv.Stderr = &stderr
-			if err := srv.Start(); err != nil {
-				t.Fatal(err)
-			}
-			var conn *Conn
-			var err error
-			for i := 0; i < 50; i++ {
-				if conn, err = DialTimeout(url, time.Second); err == nil {
-					break
-				}
-				time.Sleep(100 * time.Millisecond)
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := conn.WriteHeader(codecs); err != nil {
-				t.Fatal(err)
-			}
-			// at least 2 s, in real time, so that ffmpeg finishes probing
-			// before the connection ends
-			var clipLen time.Duration
-			for _, p := range pkts {
-				clipLen = max(clipLen, p.Time+40*time.Millisecond)
-			}
-			video := 0
-			start := time.Now()
-			for offset := time.Duration(0); offset < 2*time.Second; offset += clipLen {
-				for _, p := range pkts {
-					p.Time += offset
-					time.Sleep(time.Until(start.Add(p.Time)))
-					if err := conn.WritePacket(p); err != nil {
-						t.Fatal(err)
-					}
-					if p.Idx == 0 {
-						video++
-					}
-				}
-			}
-			if conn.TxBytes() < 10000 || conn.RxBytes() == 0 {
-				t.Errorf("TxBytes %d, RxBytes %d", conn.TxBytes(), conn.RxBytes())
-			}
-			conn.WriteTrailer()
-			conn.Close()
-			done := make(chan error, 1)
-			go func() { done <- srv.Wait() }()
-			select {
-			case <-done:
-			case <-time.After(15 * time.Second):
-				srv.Process.Kill()
-				t.Fatal("ffmpeg did not finish")
-			}
-			probe, err := exec.Command("ffprobe", "-v", "error", "-count_frames", "-show_entries",
-				"stream=codec_name,nb_read_frames", "-of", "csv=p=0", out).CombinedOutput()
-			if err != nil {
-				t.Fatalf("ffprobe: %v %s (server: %s)", err, probe, stderr.String())
-			}
-			got := strings.Fields(strings.TrimSpace(string(probe)))
+			got, video := publishToFFmpeg(t, codecs, pkts)
 			want := fmt.Sprintf("%s,%d", tc.codec, video)
 			if len(got) != 2 || got[0] != want || !strings.HasPrefix(got[1], "aac,") {
 				t.Fatalf("received %q, want %s and aac", got, want)
 			}
 		})
 	}
+}
+
+// publishToFFmpeg publishes the packets, looped for at least 2 s in real
+// time, to ffmpeg acting as an RTMP server, and returns what ffprobe says
+// about the received file (codec_name,nb_read_frames per stream) and the
+// number of video frames sent.
+func publishToFFmpeg(t *testing.T, codecs []av.CodecData, pkts []av.Packet) ([]string, int) {
+	t.Helper()
+	url := fmt.Sprintf("rtmp://127.0.0.1:%d/live/test", freePort(t))
+	out := filepath.Join(t.TempDir(), "out.flv")
+	srv := exec.Command("ffmpeg", "-v", "error", "-listen", "1", "-timeout", "10", "-f", "flv", "-i", url, "-c", "copy", out)
+	var stderr bytes.Buffer
+	srv.Stderr = &stderr
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var conn *Conn
+	var err error
+	for i := 0; i < 50; i++ {
+		if conn, err = DialTimeout(url, time.Second); err == nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.WriteHeader(codecs); err != nil {
+		t.Fatal(err)
+	}
+	// at least 2 s, in real time, so that ffmpeg finishes probing
+	// before the connection ends
+	var clipLen time.Duration
+	for _, p := range pkts {
+		clipLen = max(clipLen, p.Time+40*time.Millisecond)
+	}
+	video := 0
+	start := time.Now()
+	for offset := time.Duration(0); offset < 2*time.Second; offset += clipLen {
+		for _, p := range pkts {
+			p.Time += offset
+			time.Sleep(time.Until(start.Add(p.Time)))
+			if err := conn.WritePacket(p); err != nil {
+				t.Fatal(err)
+			}
+			if p.Idx == 0 {
+				video++
+			}
+		}
+	}
+	if conn.TxBytes() < 10000 || conn.RxBytes() == 0 {
+		t.Errorf("TxBytes %d, RxBytes %d", conn.TxBytes(), conn.RxBytes())
+	}
+	conn.WriteTrailer()
+	conn.Close()
+	done := make(chan error, 1)
+	go func() { done <- srv.Wait() }()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		srv.Process.Kill()
+		t.Fatalf("ffmpeg did not finish: %s", stderr.String())
+	}
+	probe, err := exec.Command("ffprobe", "-v", "error", "-count_frames", "-show_entries",
+		"stream=codec_name,nb_read_frames", "-of", "csv=p=0", out).CombinedOutput()
+	if err != nil {
+		t.Fatalf("ffprobe: %v %s (server: %s)", err, probe, stderr.String())
+	}
+	return strings.Fields(strings.TrimSpace(string(probe))), video
 }
 
 func TestParseURL(t *testing.T) {

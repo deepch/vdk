@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/deepch/vdk/av"
+	"github.com/deepch/vdk/codec"
 	"github.com/deepch/vdk/codec/aacparser"
 	"github.com/deepch/vdk/codec/h264parser"
 	"github.com/deepch/vdk/format/mp4/mp4io"
@@ -94,6 +95,9 @@ func (self *Demuxer) probe() (err error) {
 			if stream.CodecData, err = aacparser.NewCodecDataFromMPEG4AudioConfigBytes(esds.DecConfig); err != nil {
 				return
 			}
+			self.streams = append(self.streams, stream)
+		} else if cd := g711CodecData(stream.sample); cd != nil {
+			stream.CodecData = cd
 			self.streams = append(self.streams, stream)
 		}
 	}
@@ -309,10 +313,18 @@ func (self *Demuxer) ReadPacket() (pkt av.Packet, err error) {
 	var chosen *Stream
 	var chosenidx int
 	for i, stream := range self.streams {
+		// a track that has ended does not end the others
+		if !stream.isSampleValid() {
+			continue
+		}
 		if chosen == nil || stream.tsToTime(stream.dts) < chosen.tsToTime(chosen.dts) {
 			chosen = stream
 			chosenidx = i
 		}
+	}
+	if chosen == nil {
+		err = io.EOF
+		return
 	}
 	if false {
 		fmt.Printf("ReadPacket: chosen index=%v time=%v\n", chosen.idx, chosen.tsToTime(chosen.dts))
@@ -443,4 +455,20 @@ func (self *Stream) timeToSampleIndex(tm time.Duration) int {
 	}
 
 	return targetIndex
+}
+
+// g711CodecData returns the codec of an 'alaw' / 'ulaw' track vdk can
+// read: 8 kHz mono, with one size per sample in stsz, as this package
+// writes it. Other G.711 tracks (QuickTime stores one byte per sample
+// with a constant size) are skipped like any unsupported track.
+func g711CodecData(sample *mp4io.SampleTable) av.CodecData {
+	e := sample.SampleDesc.G711Desc
+	if e == nil || e.NumberOfChannels != 1 || e.SampleRate != 8000 ||
+		sample.SampleSize == nil || sample.SampleSize.SampleSize != 0 {
+		return nil
+	}
+	if e.Format == mp4io.ULAW {
+		return codec.NewPCMMulawCodecData()
+	}
+	return codec.NewPCMAlawCodecData()
 }

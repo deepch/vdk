@@ -23,7 +23,9 @@ type Muxer struct {
 	wpos          int64
 	fragmentIndex int
 	streams       []*Stream
+	index         []int // input stream index -> streams index, -1 if skipped
 	path          string
+	g711          bool
 }
 
 func NewMuxer(w *os.File) *Muxer {
@@ -36,9 +38,35 @@ func (self *Muxer) SetPath(path string) {
 func (self *Muxer) SetMaxFrames(count int) {
 	self.maxFrames = count
 }
+
+// SetG711 makes WriteHeader keep G.711 (PCM_ALAW, PCM_MULAW) tracks as
+// 'alaw' / 'ulaw' sample entries, codec strings "alaw" / "ulaw", 8 kHz
+// timescale, each sample lasting its size in bytes.
+//
+// It is off by default because Media Source Extensions do not play G.711
+// in MP4: Chrome's MediaSource.isTypeSupported returns false for "alaw"
+// and "ulaw", Firefox and Safari are not known to play it either, and
+// addSourceBuffer with such a codec string fails for the whole stream.
+// While it is off, G.711 tracks are skipped: the init segment, the codec
+// string from GetInit and the fragments hold only the other tracks, and
+// the video plays without sound, as before G.711 support was added.
+//
+// Turn it on for players that decode G.711 (ffmpeg, VLC, or a page that
+// decodes the samples itself, e.g. WebCodecs AudioDecoder with codec
+// "alaw" / "ulaw"), or only after the browser reported isTypeSupported
+// true for the codec string. Otherwise transcode to AAC (see
+// example/ffmpeg-audio-transcode).
+func (self *Muxer) SetG711(enable bool) {
+	self.g711 = enable
+}
 func (self *Muxer) newStream(codec av.CodecData) (err error) {
 	switch codec.Type() {
 	case av.H264, av.H265, av.AAC:
+	case av.PCM_ALAW, av.PCM_MULAW:
+		if !self.g711 {
+			err = fmt.Errorf("fmp4: codec type=%v is skipped (see SetG711)", codec.Type())
+			return
+		}
 	default:
 		err = fmt.Errorf("fmp4: codec type=%v is not supported", codec.Type())
 		return
@@ -85,7 +113,7 @@ func (self *Muxer) newStream(codec av.CodecData) (err error) {
 	case av.H265:
 		stream.sample.SyncSample = &mp4io.SyncSample{}
 		stream.timeScale = 90000
-	case av.AAC:
+	case av.AAC, av.PCM_ALAW, av.PCM_MULAW:
 		stream.timeScale = int64(codec.(av.AudioCodecData).SampleRate())
 	}
 
@@ -229,6 +257,29 @@ func (self *Stream) fillTrackAtom() (err error) {
 		self.trackAtom.Media.Info.Sound = &mp4io.SoundMediaInfo{}
 		self.codecString = "mp4a.40.2"
 
+	} else if self.Type() == av.PCM_ALAW || self.Type() == av.PCM_MULAW {
+		codec := self.CodecData.(av.AudioCodecData)
+		format, codecString := mp4io.ALAW, "alaw"
+		if self.Type() == av.PCM_MULAW {
+			format, codecString = mp4io.ULAW, "ulaw"
+		}
+		self.sample.SampleDesc.G711Desc = &mp4io.G711Desc{
+			Format:           format,
+			DataRefIdx:       1,
+			NumberOfChannels: uint16(codec.ChannelLayout().Count()),
+			SampleSize:       16,
+			SampleRate:       float64(codec.SampleRate()),
+		}
+		self.trackAtom.Header.Volume = 1
+		self.trackAtom.Header.AlternateGroup = 1
+		self.trackAtom.Header.Duration = 0
+		self.trackAtom.Media.Handler = &mp4io.HandlerRefer{
+			SubType: [4]byte{'s', 'o', 'u', 'n'},
+			Name:    []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'G', 'G', 0, 0, 0},
+		}
+		self.trackAtom.Media.Info.Sound = &mp4io.SoundMediaInfo{}
+		self.codecString = codecString
+
 	} else {
 		err = fmt.Errorf("fmp4: codec type=%d invalid", self.Type())
 	}
@@ -242,10 +293,14 @@ func (self *Muxer) WriteTrailer() (err error) {
 
 func (element *Muxer) WriteHeader(streams []av.CodecData) error {
 	element.streams = []*Stream{}
-	for _, stream := range streams {
+	element.index = make([]int, len(streams))
+	for i, stream := range streams {
+		element.index[i] = -1
 		if err := element.newStream(stream); err != nil {
 			log.Println("WriteHeader", err)
+			continue
 		}
+		element.index[i] = len(element.streams) - 1
 	}
 
 	return nil
@@ -287,16 +342,43 @@ func (element *Muxer) GetInit(streams []av.CodecData) (string, []byte) {
 	return meta, file
 }
 
+// stream returns the track of an input packet and the packet with Idx
+// renumbered to that track, or nil for a skipped or unknown stream.
+func (element *Muxer) stream(pkt av.Packet) (*Stream, av.Packet) {
+	i := int(pkt.Idx)
+	if element.index != nil {
+		if i < 0 || i >= len(element.index) {
+			return nil, pkt
+		}
+		i = element.index[i]
+	}
+	if i < 0 || i >= len(element.streams) {
+		return nil, pkt
+	}
+	pkt.Idx = int8(i)
+	return element.streams[i], pkt
+}
+
+// packetDuration is how long pkt lasts: for G.711 its size in samples, else the
+// time since the stream's previous packet.
+func (stream *Stream) packetDuration(pkt av.Packet) time.Duration {
+	if t := stream.Type(); t == av.PCM_ALAW || t == av.PCM_MULAW {
+		d, _ := stream.CodecData.(av.AudioCodecData).PacketDuration(pkt.Data)
+		return d
+	}
+	if stream.lastpkt != nil {
+		return pkt.Time - stream.lastpkt.Time
+	}
+	return 0
+}
+
 func (element *Muxer) WritePacket(pkt av.Packet, GOP bool) (bool, []byte, error) {
-	if pkt.Idx+1 > int8(len(element.streams)) {
+	stream, pkt := element.stream(pkt)
+	if stream == nil {
 		return false, nil, nil
 	}
-	stream := element.streams[pkt.Idx]
 	if GOP {
-		ts := time.Duration(0)
-		if stream.lastpkt != nil {
-			ts = pkt.Time - stream.lastpkt.Time
-		}
+		ts := stream.packetDuration(pkt)
 		got, buf, err := stream.writePacketV3(pkt, ts, element.maxFrames)
 		stream.lastpkt = &pkt
 		if err != nil {
@@ -304,10 +386,7 @@ func (element *Muxer) WritePacket(pkt av.Packet, GOP bool) (bool, []byte, error)
 		}
 		return got, buf, err
 	}
-	ts := time.Duration(0)
-	if stream.lastpkt != nil {
-		ts = pkt.Time - stream.lastpkt.Time
-	}
+	ts := stream.packetDuration(pkt)
 	got, buf, err := stream.writePacketV2(pkt, ts, element.maxFrames)
 	stream.lastpkt = &pkt
 	if err != nil {
@@ -317,7 +396,10 @@ func (element *Muxer) WritePacket(pkt av.Packet, GOP bool) (bool, []byte, error)
 }
 
 func (element *Muxer) WritePacketPrepush(pkt av.Packet, dur time.Duration, GOP bool) (bool, []byte, error) {
-	stream := element.streams[pkt.Idx]
+	stream, pkt := element.stream(pkt)
+	if stream == nil {
+		return false, nil, nil
+	}
 	if GOP {
 
 		got, buf, err := stream.writePacketV3(pkt, dur, 0)
@@ -337,7 +419,10 @@ func (element *Muxer) WritePacketPrepush(pkt av.Packet, dur time.Duration, GOP b
 }
 
 func (element *Muxer) WritePacket4(pkt av.Packet) error {
-	stream := element.streams[pkt.Idx]
+	stream, pkt := element.stream(pkt)
+	if stream == nil {
+		return nil
+	}
 	return stream.writePacketV4(pkt)
 }
 func (element *Stream) writePacketV4(pkt av.Packet) error {

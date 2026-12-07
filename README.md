@@ -42,7 +42,8 @@ flowchart TB
         flvr["format/flv"]
         mkvr["format/mkv"]
         dvrip["format/dvrip<br/>DVRIP cameras"]
-        rtsp ~~~ rtmp ~~~ mp4r ~~~ tsr ~~~ flvr ~~~ mkvr ~~~ dvrip
+        whip["format/whip<br/>WHIP ingest (OBS)"]
+        rtsp ~~~ rtmp ~~~ mp4r ~~~ tsr ~~~ flvr ~~~ mkvr ~~~ dvrip ~~~ whip
     end
 
     pkt(("av.Packet<br/>+ []av.CodecData"))
@@ -65,7 +66,8 @@ flowchart TB
         tsw["format/ts<br/>HLS segments"]
         rtmpw["format/rtmp<br/>publish"]
         mkvw["format/mkv<br/>file or live"]
-        webrtc ~~~ mp4w ~~~ fmp4 ~~~ hlsw ~~~ tsw ~~~ rtmpw ~~~ mkvw
+        whepw["format/whep<br/>WHEP playback"]
+        webrtc ~~~ mp4w ~~~ fmp4 ~~~ hlsw ~~~ tsw ~~~ rtmpw ~~~ mkvw ~~~ whepw
     end
 
     in --> pkt --> mid --> out
@@ -222,6 +224,7 @@ vdk
 ├── format/         containers and protocols
 │   ├── rtsp/       RTSP client (TCP, UDP, RTSPS, MPEG-TS over RTP)
 │   ├── webrtcv4/   WebRTC muxer on pion/webrtc v4
+│   ├── whip/       WHIP ingest server: OBS or a browser publishes, av.Packet out
 │   ├── whep/       WHEP server: WebRTC playback over plain HTTP
 │   ├── mp4/ fmp4/  MP4 files; fragmented MP4 for MSE and LL-HLS
 │   ├── hls/        live HLS and LL-HLS server: fMP4 segments, parts, blocking reload
@@ -244,19 +247,20 @@ vdk
 | `codec/h264parser`, `h265parser`, `aacparser`, `opusparser` | stable | building `CodecData`, splitting NAL units |
 | `format/rtsp` | **recommended RTSP client** | whole access units, H.264/H.265/AAC/G.711/Opus/MPEG-TS, TCP, UDP, RTSPS |
 | `format/webrtcv4` | **recommended WebRTC muxer** | browsers, pion/webrtc v4, H.264/H.265/Opus/G.711 |
+| `format/whip` | new | WHIP ingest (RFC 9725) as an `http.Handler`: OBS, browsers or gstreamer publish H.264 with Opus/G.711; each session is an `av.Demuxer` |
 | `format/whep` | new | WHEP playback as an `http.Handler`: POST an SDP offer, 201 with the answer and a `Location`, DELETE to hang up; H.264, G.711, Opus; Bearer token |
-| `format/mp4` | stable | MP4 files (H.264, AAC) |
-| `format/fmp4` | stable | fragmented MP4 (H.264, H.265, AAC, Opus): MSE players, HLS, LL-HLS parts |
+| `format/mp4` | stable | MP4 files (H.264, AAC, G.711 A-law/µ-law as `alaw`/`ulaw`) |
+| `format/fmp4` | stable | fragmented MP4 (H.264, H.265, AAC, Opus, G.711): MSE players, HLS, LL-HLS parts; browsers do not play G.711, so `format/hls` leaves it out |
 | `format/hls` | stable | live HLS / LL-HLS from any packet source, as an `http.Handler` |
 | `format/ts` | stable | MPEG-TS files, TS demuxing |
-| `format/flv`, `format/rtmp` | stable | RTMP ingest and publish; `rtmps://`; H.265 as Enhanced RTMP (`hvc1`), as YouTube and ffmpeg expect |
+| `format/flv`, `format/rtmp` | stable | RTMP ingest and publish; `rtmps://`; H.264, H.265 as Enhanced RTMP (`hvc1`, as YouTube and ffmpeg expect), AAC, G.711 A-law/µ-law |
 | `format/mkv` | stable | Matroska read and write: H.264, H.265, AAC, G.711 A-law/µ-law, PCM, Opus; files with Cues and duration, or a live stream to any `io.Writer`; `.webm` read only |
 | `format/dvrip` | stable | DVRIP (Xiongmai) cameras: `dvrip://` URLs, H.264/H.265 and G.711 A-law, `Client.Record` to Matroska |
 | `format/aac` | stable | raw ADTS AAC |
 | `format/rtspv2` | legacy | channel-based RTSP client used by older projects; replay and proxy modes |
 | `format/webrtcv3` | legacy | pion v3 muxer; depends on `pion/dtls/v2`, which has unfixed advisories. Move to `webrtcv4` |
 | `format/webrtc` | legacy | first WebRTC muxer |
-| `format/mp4f`, `format/mp4m`, `format/mse`, `format/nvr`, `format/raw` | special-purpose | fMP4 writers used by RTSPtoWeb, MSE over HTTP, NVR storage, raw dumps |
+| `format/mp4f`, `format/mp4m`, `format/mse`, `format/nvr`, `format/raw` | special-purpose | fMP4 writers used by RTSPtoWeb, MSE over HTTP, NVR storage, raw dumps; `mp4f` writes G.711 only after `SetG711(true)` |
 | `cgo/ffmpeg`, `av/transcode` | optional | decoding and audio transcoding; needs ffmpeg headers and cgo |
 
 ## Projects built on vdk
@@ -269,6 +273,7 @@ production.
 | **Into the browser** | |
 | [RTSPtoWeb](https://github.com/deepch/RTSPtoWeb) | RTSP cameras onto a web page: WebRTC, MSE, HLS, LL-HLS, with a web UI and API |
 | [RTSPtoWebRTC](https://github.com/deepch/RTSPtoWebRTC) | RTSP into the browser over WebRTC |
+| [RTSPtoWHEP](https://github.com/deepch/RTSPtoWHEP) | RTSP cameras as WHEP endpoints, for browsers and any WHEP player |
 | [RTSPtoWSMP4f](https://github.com/deepch/RTSPtoWSMP4f) | fMP4 over WebSocket, played with MSE |
 | [DVRIPtoWebRTC](https://github.com/deepch/DVRIPtoWebRTC) | DVRIP (Xiongmai) cameras into the browser over WebRTC |
 | [RTMPtoWebRTC](https://github.com/deepch/RTMPtoWebRTC) | RTMP into the browser over WebRTC |

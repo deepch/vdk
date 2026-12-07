@@ -1730,6 +1730,7 @@ type SampleDesc struct {
 	AVC1Desc *AVC1Desc
 	HV1Desc  *HV1Desc
 	MP4ADesc *MP4ADesc
+	G711Desc *G711Desc
 	Unknowns []Atom
 	AtomPos
 }
@@ -1754,6 +1755,9 @@ func (self SampleDesc) marshal(b []byte) (n int) {
 	if self.MP4ADesc != nil {
 		_childrenNR++
 	}
+	if self.G711Desc != nil {
+		_childrenNR++
+	}
 	_childrenNR += len(self.Unknowns)
 	pio.PutI32BE(b[n:], int32(_childrenNR))
 	n += 4
@@ -1765,6 +1769,9 @@ func (self SampleDesc) marshal(b []byte) (n int) {
 	}
 	if self.MP4ADesc != nil {
 		n += self.MP4ADesc.Marshal(b[n:])
+	}
+	if self.G711Desc != nil {
+		n += self.G711Desc.Marshal(b[n:])
 	}
 	for _, atom := range self.Unknowns {
 		n += atom.Marshal(b[n:])
@@ -1784,6 +1791,9 @@ func (self SampleDesc) Len() (n int) {
 	}
 	if self.MP4ADesc != nil {
 		n += self.MP4ADesc.Len()
+	}
+	if self.G711Desc != nil {
+		n += self.G711Desc.Len()
 	}
 	for _, atom := range self.Unknowns {
 		n += atom.Len()
@@ -1836,6 +1846,13 @@ func (self *SampleDesc) Unmarshal(b []byte, offset int) (n int, err error) {
 				}
 				self.MP4ADesc = atom
 			}
+		case ALAW, ULAW:
+			atom := &G711Desc{}
+			if _, err = atom.Unmarshal(b[n:n+size], offset+n); err != nil {
+				err = parseErr("g711", n+offset, err)
+				return
+			}
+			self.G711Desc = atom
 		default:
 			{
 				atom := &Dummy{Tag_: tag, Data: b[n : n+size]}
@@ -1863,6 +1880,9 @@ func (self SampleDesc) Children() (r []Atom) {
 	}
 	if self.MP4ADesc != nil {
 		r = append(r, self.MP4ADesc)
+	}
+	if self.G711Desc != nil {
+		r = append(r, self.G711Desc)
 	}
 	r = append(r, self.Unknowns...)
 	return

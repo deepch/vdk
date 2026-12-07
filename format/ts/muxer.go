@@ -111,8 +111,14 @@ func (self *Muxer) WritePATPMT() (err error) {
 		return
 	}
 
+	// List the streams in track order: the demuxer numbers its tracks
+	// in PMT order.
 	var elemStreams []tsio.ElementaryStreamInfo
-	for _, stream := range self.streams {
+	for idx := 0; len(self.streams) > 0 && idx <= maxIdx(self.streams); idx++ {
+		stream, ok := self.streams[idx]
+		if !ok {
+			continue
+		}
 		switch stream.Type() {
 		case av.AAC:
 			elemStreams = append(elemStreams, tsio.ElementaryStreamInfo{
@@ -148,6 +154,13 @@ func (self *Muxer) WritePATPMT() (err error) {
 		return
 	}
 
+	return
+}
+
+func maxIdx(streams map[int]*Stream) (n int) {
+	for idx := range streams {
+		n = max(n, idx)
+	}
 	return
 }
 
