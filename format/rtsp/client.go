@@ -16,6 +16,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/deepch/vdk/av"
@@ -70,8 +72,11 @@ type Client struct {
 
 	authHeaders func(method string) []string
 
-	url         *url.URL
-	conn        *connWithTimeout
+	url  *url.URL
+	conn *connWithTimeout
+	// wmu serializes writes to conn (requests and WriteRTCP); a pointer
+	// because HandleCodecDataChange copies the Client.
+	wmu         *sync.Mutex
 	brconn      *bufio.Reader
 	requestUri  string
 	cseq        uint
@@ -153,6 +158,7 @@ func DialTLSTimeout(uri string, timeout time.Duration, config *tls.Config) (self
 
 	self = &Client{
 		conn:            connt,
+		wmu:             &sync.Mutex{},
 		brconn:          bufio.NewReaderSize(connt, 256),
 		url:             URL,
 		requestUri:      u2.String(),
@@ -265,6 +271,10 @@ func (self *Client) SendRtpKeepalive() (err error) {
 }
 
 func (self *Client) WriteRequest(req Request) (err error) {
+	if self.wmu != nil {
+		self.wmu.Lock()
+		defer self.wmu.Unlock()
+	}
 	self.setTimeout()
 	self.cseq++
 
@@ -832,7 +842,7 @@ func (self *Client) Describe() (streams []sdp.Media, err error) {
 
 	self.streams = []*Stream{}
 	for _, media := range medias {
-		stream := &Stream{Sdp: media, client: self}
+		stream := &Stream{Sdp: media, client: self, ssrc: new(atomic.Uint64)}
 		if err = stream.makeCodecData(); err != nil && DebugRtsp {
 			fmt.Println("rtsp: makeCodecData error", err)
 		}
@@ -1219,6 +1229,9 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 	}
 
 	timestamp := binary.BigEndian.Uint32(packet[4:8])
+	if self.ssrc != nil && len(packet) >= 12 {
+		self.ssrc.Store(1<<32 | uint64(binary.BigEndian.Uint32(packet[8:12])))
+	}
 
 	/*
 		Test offset
