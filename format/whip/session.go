@@ -1,6 +1,7 @@
 package whip
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/deepch/vdk/av"
@@ -50,6 +52,9 @@ type Session struct {
 	streams     []av.CodecData
 	streamsErr  error
 	index       map[*input]int8
+	pending     *packet // ReadPacket only: the key frame after ErrCodecChanged
+
+	videoSSRC atomic.Uint32
 }
 
 type input struct {
@@ -58,8 +63,9 @@ type input struct {
 }
 
 type packet struct {
-	in  *input
-	pkt av.Packet
+	in    *input
+	pkt   av.Packet
+	codec av.CodecData // set: the codec of in changes before pkt
 }
 
 func newSession(srv *Server, id string, r *http.Request) *Session {
@@ -248,6 +254,17 @@ func (s *Session) startConnectTimer() {
 // codecs, video first. Tracks still unknown after ProbeTimeout are left
 // out.
 func (s *Session) Streams() ([]av.CodecData, error) {
+	s.probe()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.streamsErr != nil {
+		return nil, s.streamsErr
+	}
+	return append([]av.CodecData(nil), s.streams...), nil
+}
+
+// probe waits once for the codecs and fixes the stream indexes.
+func (s *Session) probe() {
 	s.streamsOnce.Do(func() {
 		wait := s.srv.opts.ProbeTimeout
 		if wait <= 0 {
@@ -275,14 +292,19 @@ func (s *Session) Streams() ([]av.CodecData, error) {
 			s.streamsErr = ErrProbeTimeout
 		}
 	})
-	return s.streams, s.streamsErr
 }
 
 // ReadPacket returns the next packet. Packet.Idx indexes the slice
 // Streams returned; Time starts near zero and is shared by all tracks.
+// ErrCodecChanged is not the end of the session: call Streams and read on.
 func (s *Session) ReadPacket() (av.Packet, error) {
-	if _, err := s.Streams(); err != nil {
-		return av.Packet{}, err
+	s.probe()
+	if s.streamsErr != nil {
+		return av.Packet{}, s.streamsErr
+	}
+	if p := s.pending; p != nil {
+		s.pending = nil
+		return p.pkt, nil
 	}
 	for {
 		select {
@@ -292,6 +314,13 @@ func (s *Session) ReadPacket() (av.Packet, error) {
 				continue
 			}
 			p.pkt.Idx = idx
+			if p.codec != nil {
+				s.mu.Lock()
+				s.streams[idx] = p.codec
+				s.mu.Unlock()
+				s.pending = &p
+				return av.Packet{}, ErrCodecChanged
+			}
 			return p.pkt, nil
 		case <-s.done:
 			return av.Packet{}, s.Err()
@@ -328,9 +357,23 @@ func (s *Session) base(now time.Time) time.Duration {
 	return now.Sub(s.t0)
 }
 
+// RequestKeyFrame asks the publisher for a key frame (RTCP PLI). It is
+// safe to call from any goroutine.
+func (s *Session) RequestKeyFrame() error {
+	ssrc := s.videoSSRC.Load()
+	if ssrc == 0 {
+		return nil // no video yet
+	}
+	return s.pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: ssrc}})
+}
+
 func (s *Session) emit(in *input, pkt av.Packet) bool {
+	return s.send(packet{in: in, pkt: pkt})
+}
+
+func (s *Session) send(p packet) bool {
 	select {
-	case s.pkts <- packet{in: in, pkt: pkt}:
+	case s.pkts <- p:
 		return true
 	case <-s.done:
 		return false
@@ -443,13 +486,18 @@ func (s *Session) readH264(in *input, t *webrtc.TrackRemote) {
 	sb := samplebuilder.New(512, &codecs.H264Packet{IsAVC: true}, 90000, samplebuilder.WithMaxTimeDelay(500*time.Millisecond))
 	clk := clock{rate: 90000}
 	needKey := true
-	var lastPLI time.Time
+	s.videoSSRC.Store(uint32(t.SSRC()))
+	every := s.srv.opts.KeyFrameInterval
+	if every == 0 {
+		every = DefaultKeyFrameInterval
+	}
+	var lastPLI, lastKey time.Time
 	pli := func() {
 		if time.Since(lastPLI) < 500*time.Millisecond {
 			return
 		}
 		lastPLI = time.Now()
-		s.pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(t.SSRC())}})
+		s.RequestKeyFrame()
 	}
 	pli()
 
@@ -459,6 +507,9 @@ func (s *Session) readH264(in *input, t *webrtc.TrackRemote) {
 			return
 		}
 		sb.Push(p)
+		if every > 0 && !lastKey.IsZero() && time.Since(lastKey) > every && time.Since(lastPLI) > every {
+			pli()
+		}
 		for sample := sb.Pop(); sample != nil; sample = sb.Pop() {
 			if sample.PrevDroppedPackets > 0 {
 				needKey = true
@@ -466,21 +517,30 @@ func (s *Session) readH264(in *input, t *webrtc.TrackRemote) {
 			}
 			nalus := splitAVCC(sample.Data)
 			key := false
+			var auSPS, auPPS []byte
 			for _, n := range nalus {
 				switch n[0] & 0x1f {
 				case h264parser.NALU_SPS:
-					sps = n
+					sps, auSPS = n, n
 				case h264parser.NALU_PPS:
-					pps = n
+					pps, auPPS = n, n
 				case 5:
 					key = true
 				}
 			}
+			var changed av.CodecData
 			if cd == nil && sps != nil && pps != nil {
 				c, err := h264parser.NewCodecDataFromSPSAndPPS(sps, pps)
 				if err == nil {
 					cd = &c
 					s.setCodec(in, c)
+				}
+			} else if cd != nil && key && auSPS != nil && auPPS != nil &&
+				(!bytes.Equal(auSPS, cd.SPS()) || !bytes.Equal(auPPS, cd.PPS())) {
+				// New parameter sets, e.g. a browser raised the resolution.
+				if c, err := h264parser.NewCodecDataFromSPSAndPPS(auSPS, auPPS); err == nil {
+					cd = &c
+					changed = c
 				}
 			}
 			tm := clk.time(s, sample.PacketTimestamp)
@@ -489,11 +549,14 @@ func (s *Session) readH264(in *input, t *webrtc.TrackRemote) {
 				continue
 			}
 			needKey = false
+			if key {
+				lastKey = time.Now()
+			}
 			data := frame(nalus, cd)
 			if len(data) == 0 {
 				continue
 			}
-			if !s.emit(in, av.Packet{IsKeyFrame: key, Time: tm, Data: data}) {
+			if !s.send(packet{in: in, pkt: av.Packet{IsKeyFrame: key, Time: tm, Data: data}, codec: changed}) {
 				return
 			}
 		}

@@ -18,6 +18,10 @@
 //			...
 //			for {
 //				pkt, err := s.ReadPacket()
+//				if err == whip.ErrCodecChanged {
+//					codecs, _ = s.Streams() // new SPS/PPS, e.g. higher resolution
+//					continue
+//				}
 //				if err != nil {
 //					return
 //				}
@@ -26,6 +30,10 @@
 //		},
 //	})
 //	http.Handle("/whip/", srv)
+//
+// Browsers send key frames only when asked, so the session sends a PLI
+// whenever the last key frame is older than Options.KeyFrameInterval (2s);
+// Session.RequestKeyFrame asks at once.
 //
 // Video is H264, audio is Opus, PCMA or PCMU. Video packets hold one access
 // unit in AVCC form (4-byte lengths, no SPS, PPS or AUD), as format/rtsp
@@ -57,6 +65,8 @@ const (
 	DefaultGatherTimeout  = 2 * time.Second
 	DefaultConnectTimeout = 30 * time.Second
 	DefaultProbeTimeout   = 10 * time.Second
+
+	DefaultKeyFrameInterval = 2 * time.Second
 )
 
 // MaxOfferSize bounds the SDP offer read from a POST body.
@@ -68,6 +78,12 @@ var (
 	ErrFailed         = errors.New("whip: peer connection failed")
 	ErrConnectTimeout = errors.New("whip: peer did not connect in time")
 	ErrProbeTimeout   = errors.New("whip: no media in time")
+
+	// ErrCodecChanged is returned once by ReadPacket when the publisher
+	// sends new SPS/PPS (browsers raise the resolution after the first
+	// seconds). Call Streams for the new codecs and go on reading: the
+	// next packet is the key frame that starts with them.
+	ErrCodecChanged = errors.New("whip: codec data changed, call Streams")
 )
 
 // ICEServer is a STUN or TURN server.
@@ -114,6 +130,13 @@ type Options struct {
 	// ProbeTimeout bounds Session.Streams: tracks that send nothing
 	// usable in time are left out. Default 10s.
 	ProbeTimeout time.Duration
+
+	// KeyFrameInterval asks the publisher for a key frame (RTCP PLI)
+	// whenever the last one is older than this. Browsers send key frames
+	// only when asked; OBS has its own interval and is rarely affected.
+	// Default 2s; negative turns it off (PLI then goes out only at the
+	// start and after packet loss).
+	KeyFrameInterval time.Duration
 
 	// Configure, when set, is called last and may change any pion
 	// setting, e.g. SetICEUDPMux to serve every session on one UDP port.

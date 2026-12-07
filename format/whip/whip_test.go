@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/deepch/vdk/av"
+	"github.com/deepch/vdk/codec/h264parser"
+	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
 )
@@ -300,5 +302,115 @@ func TestSprop(t *testing.T) {
 	sps, pps := spropParameterSets(fmtp)
 	if !bytes.Equal(sps, testSPS) || !bytes.Equal(pps, testPPS) {
 		t.Fatalf("%x %x", sps, pps)
+	}
+}
+
+// A browser raises the resolution with new SPS/PPS and sends key frames
+// only when asked.
+func TestCodecChangeAndKeyFrameRequests(t *testing.T) {
+	sps2 := []byte{0x67, 0x42, 0xc0, 0x1f, 0xda, 0x01, 0x40, 0x16, 0xec, 0x04, 0x40, 0x00, 0x00, 0x03, 0x00, 0x40, 0x00, 0x00, 0x0c, 0x83, 0xc6, 0x0c, 0xa8}
+	sessions := make(chan *Session, 1)
+	srv := NewServer(Options{NoDefaultSTUN: true, Configure: loopback, KeyFrameInterval: 300 * time.Millisecond, OnPublish: func(s *Session) { sessions <- s }})
+	defer srv.Close()
+	hs := httptest.NewServer(srv)
+	defer hs.Close()
+
+	p := newPublisher(t, webrtc.MimeTypeOpus)
+	plis := make(chan struct{}, 100)
+	for _, s := range p.pc.GetSenders() {
+		if s.Track() != nil && s.Track().Kind() == webrtc.RTPCodecTypeVideo {
+			go func() {
+				for {
+					pkts, _, err := s.ReadRTCP()
+					if err != nil {
+						return
+					}
+					for _, pk := range pkts {
+						if _, ok := pk.(*rtcp.PictureLossIndication); ok {
+							select {
+							case plis <- struct{}{}:
+							default:
+							}
+						}
+					}
+				}
+			}()
+		}
+	}
+	resp := p.publish(t, hs.URL+"/whip/cam", "")
+	answer, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err := p.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: string(answer)}); err != nil {
+		t.Fatal(err)
+	}
+	sess := <-sessions
+
+	send := make(chan []byte, 1)
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		tick := time.NewTicker(40 * time.Millisecond)
+		defer tick.Stop()
+		for i := 0; ; i++ {
+			var data []byte
+			select {
+			case <-stop:
+				return
+			case data = <-send:
+			case <-tick.C:
+				data = annexB(testP)
+				if i < 25 && i%5 == 0 { // key frames until the session is up
+					data = annexB(testSPS, testPPS, testIDR)
+				}
+			}
+			p.video.WriteSample(media.Sample{Data: data, Duration: 40 * time.Millisecond})
+			p.audio.WriteSample(media.Sample{Data: []byte{0xf8, 0xff, 0xfe}, Duration: 20 * time.Millisecond})
+		}
+	}()
+
+	codecs, err := sess.Streams()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(codecs[0].(h264parser.CodecData).SPS(), testSPS) {
+		t.Fatal("first SPS not in Streams")
+	}
+
+	// With key frames only at the start, the session asks for more.
+	n := 0
+	deadline := time.After(5 * time.Second)
+	for n < 3 {
+		select {
+		case <-plis:
+			n++
+		case <-deadline:
+			t.Fatalf("%d PLIs in 5s with KeyFrameInterval 300ms", n)
+		}
+	}
+
+	send <- annexB(sps2, testPPS, testIDR)
+	for {
+		pkt, err := sess.ReadPacket()
+		if err == ErrCodecChanged {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = pkt
+	}
+	codecs, err = sess.Streams()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(codecs[0].(h264parser.CodecData).SPS(), sps2) {
+		t.Fatal("Streams after ErrCodecChanged has the old SPS")
+	}
+	pkt, err := sess.ReadPacket()
+	if err != nil || pkt.Idx != 0 || !pkt.IsKeyFrame || !bytes.Equal(pkt.Data, avcc(testIDR)) {
+		t.Fatalf("after ErrCodecChanged: %v key=%v idx=%d %x", err, pkt.IsKeyFrame, pkt.Idx, pkt.Data)
+	}
+	if err := sess.RequestKeyFrame(); err != nil {
+		t.Fatal(err)
 	}
 }
