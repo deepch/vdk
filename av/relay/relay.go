@@ -1,4 +1,5 @@
-// Package relay keeps one source session (an RTSP camera by default) per
+// Package relay keeps one source session (an RTSP camera, or MPEG-TS over
+// SRT for srt:// URLs) per
 // stream and fans its packets out to any number of viewers.
 //
 // A Hub holds named streams. A stream connects when it is added
@@ -46,7 +47,7 @@ var (
 
 // Config describes one stream source.
 type Config struct {
-	URL          string // rtsp:// or rtsps://
+	URL          string // rtsp://, rtsps:// or srt:// (format/srt URL keys)
 	OnDemand     bool   // connect only while somebody watches
 	DisableAudio bool   // do not set up the audio track
 	Debug        bool   // log the RTSP dialogue
@@ -57,7 +58,7 @@ type Config struct {
 
 // Options tune a Hub. Zero values take the defaults.
 type Options struct {
-	Dial          Dialer        // default DialRTSP
+	Dial          Dialer        // default DialRTSP, DialSRT for srt:// URLs
 	RetryDelay    time.Duration // pause before reconnecting, default 1s
 	IdleTimeout   time.Duration // on-demand stop after no viewers, default 20s
 	PacketTimeout time.Duration // reconnect after source silence, default 20s
@@ -74,7 +75,7 @@ type Options struct {
 
 func (o *Options) defaults() {
 	if o.Dial == nil {
-		o.Dial = DialRTSP
+		o.Dial = dialByScheme
 	}
 	if o.RetryDelay <= 0 {
 		o.RetryDelay = time.Second
