@@ -12,6 +12,7 @@ import (
 	"github.com/deepch/vdk/av"
 	"github.com/deepch/vdk/codec/aacparser"
 	"github.com/deepch/vdk/codec/h265parser"
+	"github.com/deepch/vdk/codec/opusparser"
 	"github.com/deepch/vdk/format/fmp4/fmp4io"
 )
 
@@ -187,5 +188,32 @@ func TestMovieH265AAC(t *testing.T) {
 	dec, err := exec.Command("ffmpeg", "-v", "error", "-i", name, "-f", "null", "-").CombinedOutput()
 	if err != nil || len(bytes.TrimSpace(dec)) > 0 {
 		t.Fatalf("decode: %v\n%s", err, dec)
+	}
+}
+
+// TestOpusSpecificBox checks the dOps box of an Opus track. Chrome rejects
+// an init segment whose InputSampleRate differs from the sample entry's.
+func TestOpusSpecificBox(t *testing.T) {
+	for _, ch := range []int{1, 2} {
+		f, err := NewTrack(opusparser.NewCodecData(ch))
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := f.atom.Media.Info.Sample.SampleDesc.OpusDesc
+		if e == nil || e.Conf == nil {
+			t.Fatal("no Opus sample entry")
+		}
+		if e.Conf.InputSampleRate != 48000 || e.SampleRate != 48000 {
+			t.Errorf("%d ch: dOps InputSampleRate %d, entry rate %v", ch, e.Conf.InputSampleRate, e.SampleRate)
+		}
+		if int(e.NumberOfChannels) != ch || int(e.Conf.OutputChannelCount) != ch {
+			t.Errorf("%d ch: entry %d, dOps %d", ch, e.NumberOfChannels, e.Conf.OutputChannelCount)
+		}
+		b := make([]byte, e.Len())
+		e.Marshal(b)
+		i := bytes.Index(b, []byte("dOps"))
+		if i < 0 || !bytes.Equal(b[i+8:i+12], []byte{0, 0, 0xbb, 0x80}) {
+			t.Errorf("%d ch: dOps bytes % x", ch, b[i:])
+		}
 	}
 }
