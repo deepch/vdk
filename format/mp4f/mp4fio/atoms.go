@@ -142,29 +142,21 @@ func (self TrackFragRun) marshal(b []byte) (n int) {
 		}
 	}
 
-	for i, entry := range self.Entries {
-		var flags uint32
-		if i > 0 {
-			flags = self.Flags
-		} else {
-			flags = self.FirstSampleFlags
-		}
-		//if flags&TRUN_SAMPLE_DURATION != 0 {
+	// Which fields a sample has is set by the trun flags, for the first
+	// sample too; FirstSampleFlags is that sample's sample_flags.
+	// Duration, size and composition offset are always written (the
+	// fragments of this package set their flags).
+	for _, entry := range self.Entries {
 		pio.PutU32BE(b[n:], entry.Duration)
 		n += 4
-		//}
-		//if flags&TRUN_SAMPLE_SIZE != 0 {
 		pio.PutU32BE(b[n:], entry.Size)
 		n += 4
-		//}
-		if flags&mp4io.TRUN_SAMPLE_FLAGS != 0 {
+		if self.Flags&mp4io.TRUN_SAMPLE_FLAGS != 0 {
 			pio.PutU32BE(b[n:], entry.Flags)
 			n += 4
 		}
-		//if flags&TRUN_SAMPLE_CTS != 0 {
 		pio.PutU32BE(b[n:], entry.Cts)
 		n += 4
-		//}
 	}
 	return
 }
@@ -184,25 +176,9 @@ func (self TrackFragRun) Len() (n int) {
 		}
 	}
 
-	for i := range self.Entries {
-		var flags uint32
-		if i > 0 {
-			flags = self.Flags
-		} else {
-			flags = self.FirstSampleFlags
-		}
-		//if flags&TRUN_SAMPLE_DURATION != 0 {
-		n += 4
-		//}
-		//if flags&TRUN_SAMPLE_SIZE != 0 {
-		n += 4
-		//}
-		if flags&mp4io.TRUN_SAMPLE_FLAGS != 0 {
-			n += 4
-		}
-		//if flags&TRUN_SAMPLE_CTS != 0 {
-		n += 4
-		//}
+	n += len(self.Entries) * 12
+	if self.Flags&mp4io.TRUN_SAMPLE_FLAGS != 0 {
+		n += len(self.Entries) * 4
 	}
 	return
 }
