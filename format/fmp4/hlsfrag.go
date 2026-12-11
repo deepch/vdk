@@ -53,6 +53,45 @@ func NewMovie(streams []av.CodecData) (*MovieFragmenter, error) {
 	return f, err
 }
 
+// SetCodecData replaces the codec data stored by NewMovie and rebuilds the init segment.
+// MovieHeader returns that new init. A slice previously returned by MovieHeader is not modified.
+func (f *MovieFragmenter) SetCodecData(streams []av.CodecData) error {
+	if len(streams) != len(f.tracks) {
+		return fmt.Errorf("fmp4: %d codec data for %d tracks", len(streams), len(f.tracks))
+	}
+	// Build the replacement off to the side. A failure leaves the fragmenter,
+	// and the init buffer MovieHeader already handed out, as they were.
+	tracks := make([]*TrackFragmenter, len(streams))
+	atoms := make([]*fmp4io.Track, len(streams))
+	vidx := -1
+	for i, cd := range streams {
+		tr := new(TrackFragmenter)
+		*tr = *f.tracks[i]
+		tr.codecData = cd
+		atom, err := tr.Track()
+		if err != nil {
+			return fmt.Errorf("track %d: %w", i, err)
+		}
+		tr.atom = atom
+		tracks[i] = tr
+		atoms[i] = atom
+		if cd.Type().IsVideo() {
+			vidx = i
+		}
+	}
+	if vidx < 0 {
+		return errors.New("no video track found")
+	}
+	hdr, err := MovieHeader(atoms)
+	if err != nil {
+		return err
+	}
+	f.tracks = tracks
+	f.vidx = vidx
+	f.fhdr = hdr
+	return nil
+}
+
 // Fragment produces a fragment out of the currently-queued packets.
 func (f *MovieFragmenter) Fragment() (fragment.Fragment, error) {
 	dur := f.tracks[f.vidx].Duration()
