@@ -622,3 +622,87 @@ func h265(t *testing.T) h265parser.CodecData {
 	}
 	return c
 }
+
+// ratedSource is a fake source that reports one bitrate. It is not an
+// RTSP session; Stream.Bitrate must read this value instead of dialing.
+type ratedSource struct {
+	*fakeSource
+	bits atomic.Int64
+}
+
+func (r *ratedSource) Bitrate() int64 { return r.bits.Load() }
+
+func TestStreamBitrate(t *testing.T) {
+	tests := []struct {
+		name string
+		fn   func(t *testing.T)
+	}{
+		{name: "returns the connected source rate", fn: testStreamBitrateFromSource},
+		{name: "source without bitrate returns zero", fn: testStreamBitrateWithoutMethod},
+		{name: "disconnected stream returns zero", fn: testStreamBitrateDisconnected},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.fn(t)
+		})
+	}
+}
+
+func testStreamBitrateFromSource(t *testing.T) {
+	t.Helper()
+	d := newDialer()
+	src := &ratedSource{fakeSource: newFake(h264(t))}
+	src.bits.Store(12345)
+	d.sources <- src
+	h := testHub(t, d, nil)
+	if err := h.Add("cam", Config{URL: "rtsp://x"}); err != nil {
+		t.Fatal(err)
+	}
+	s, ok := h.Get("cam")
+	if !ok {
+		t.Fatal("missing stream")
+	}
+	eventually(t, "source bitrate", func() bool { return s.Bitrate() == 12345 })
+	if got := s.Bitrate(); got != 12345 {
+		t.Fatalf("bitrate = %d, want 12345", got)
+	}
+	if got := d.dials.Load(); got != 1 {
+		t.Fatalf("dials = %d, want 1", got)
+	}
+}
+
+func testStreamBitrateWithoutMethod(t *testing.T) {
+	t.Helper()
+	d := newDialer()
+	d.sources <- newFake(h264(t))
+	h := testHub(t, d, nil)
+	if err := h.Add("cam", Config{URL: "rtsp://x"}); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := h.Get("cam")
+	if _, err := s.Codecs(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Bitrate(); got != 0 {
+		t.Fatalf("bitrate = %d, want 0", got)
+	}
+	if got := d.dials.Load(); got != 1 {
+		t.Fatalf("dials = %d, want 1", got)
+	}
+}
+
+func testStreamBitrateDisconnected(t *testing.T) {
+	t.Helper()
+	d := newDialer()
+	h := testHub(t, d, nil)
+	if err := h.Add("cam", Config{URL: "rtsp://x", OnDemand: true}); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := h.Get("cam")
+	if got := s.Bitrate(); got != 0 {
+		t.Fatalf("bitrate = %d, want 0", got)
+	}
+	if got := d.dials.Load(); got != 0 {
+		t.Fatalf("dials = %d, want 0", got)
+	}
+}

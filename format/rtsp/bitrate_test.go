@@ -1,0 +1,334 @@
+package rtsp
+
+import (
+	"io"
+	"net"
+	"sync"
+	"testing"
+	"time"
+)
+
+// bitrateStep is one moment in a window. add and query at the same
+// time add first: elapsed zero must return 0, not panic.
+type bitrateStep struct {
+	at    time.Duration
+	add   int
+	query bool
+	want  int64
+}
+
+func TestBitrate(t *testing.T) {
+	base := time.Unix(1_700_000_000, 0)
+	tests := []struct {
+		name      string
+		nilWindow bool
+		steps     []bitrateStep
+	}{
+		{
+			name:      "no bytes",
+			nilWindow: false,
+			steps: []bitrateStep{
+				{at: 5 * time.Second, query: true, want: 0},
+			},
+		},
+		{
+			name:      "nil window and zero client",
+			nilWindow: true,
+		},
+		{
+			name: "bytes at elapsed zero",
+			steps: []bitrateStep{
+				{at: 0, add: 1000, query: true, want: 0},
+			},
+		},
+		{
+			// 100 * 8 / 3 = 266
+			name: "partial window divides by elapsed",
+			steps: []bitrateStep{
+				{at: 0, add: 100},
+				{at: 3 * time.Second, query: true, want: 266},
+			},
+		},
+		{
+			// 7500 * 8 / 60 = 1000
+			name: "full window divides by 60",
+			steps: []bitrateStep{
+				{at: 0, add: 7500},
+				{at: 60 * time.Second, query: true, want: 1000},
+			},
+		},
+		{
+			// At 70s the byte from 0s is gone. The byte from 40s remains.
+			// 7500 * 8 / 60 = 1000
+			name: "past 60 seconds divides bytes still inside by 60",
+			steps: []bitrateStep{
+				{at: 0, add: 7500},
+				{at: 40 * time.Second, add: 7500},
+				{at: 70 * time.Second, query: true, want: 1000},
+			},
+		},
+		{
+			// At 60s both bytes are inside: 10000 * 8 / 60 = 1333.
+			// At 61s the first has aged out: 5000 * 8 / 60 = 666.
+			name: "byte older than 60 seconds drops",
+			steps: []bitrateStep{
+				{at: 0, add: 5000},
+				{at: 10 * time.Second, add: 5000},
+				{at: 60 * time.Second, query: true, want: 1333},
+				{at: 61 * time.Second, query: true, want: 666},
+			},
+		},
+		{
+			// After the gap the new byte is a new window: 5000 * 8 / 5 = 8000.
+			// Dividing the same byte by 60 would be 666.
+			name: "pause that clears the window starts it over",
+			steps: []bitrateStep{
+				{at: 0, add: 5000},
+				{at: 61 * time.Second, query: true, want: 0},
+				{at: 61 * time.Second, add: 5000},
+				{at: 66 * time.Second, query: true, want: 8000},
+			},
+		},
+		{
+			// At 60s both bytes count: 18000 * 8 / 60 = 2400.
+			// At 80s only the later byte remains: 9000 * 8 / 60 = 1200.
+			name: "silence in a full window lowers the average",
+			steps: []bitrateStep{
+				{at: 0, add: 9000},
+				{at: 30 * time.Second, add: 9000},
+				{at: 60 * time.Second, query: true, want: 2400},
+				{at: 80 * time.Second, query: true, want: 1200},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.nilWindow {
+				var w *bitrateWindow
+				w.add(5, base)
+				if got := w.bitrate(base); got != 0 {
+					t.Fatalf("nil window bitrate = %d, want 0", got)
+				}
+				var c Client
+				if got := c.Bitrate(); got != 0 {
+					t.Fatalf("zero Client bitrate = %d, want 0", got)
+				}
+				return
+			}
+			w := newBitrateWindow()
+			for _, st := range tt.steps {
+				at := base.Add(st.at)
+				if st.add > 0 {
+					w.add(st.add, at)
+				}
+				if !st.query {
+					continue
+				}
+				if got := w.bitrate(at); got != st.want {
+					t.Fatalf("at %s: bitrate = %d, want %d", st.at, got, st.want)
+				}
+			}
+		})
+	}
+}
+
+func TestBitrateRTP(t *testing.T) {
+	tests := []struct {
+		name string
+		fn   func(t *testing.T)
+	}{
+		{name: "two tracks sum into one rate", fn: testBitrateTwoTracks},
+		{name: "tcp and udp count payload without header or padding", fn: testBitrateTCPAndUDP},
+		{name: "codec error still counts payload", fn: testBitrateCodecErrorCounts},
+		{name: "short packet and codec change are not counted", fn: testBitrateSkipsEarlyExits},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.fn(t)
+		})
+	}
+}
+
+// bitrateSinceFirst asks the window d after its first counted byte.
+func bitrateSinceFirst(c *Client, d time.Duration) int64 {
+	c.bitrate.mu.Lock()
+	start := c.bitrate.start
+	c.bitrate.mu.Unlock()
+	return c.bitrate.bitrate(start.Add(d))
+}
+
+func testBitrateTwoTracks(t *testing.T) {
+	t.Helper()
+	c := testClient()
+	c.bitrate = newBitrateWindow()
+	// Video payload is 6 bytes; the access unit is 4 + 6. Audio payload
+	// is 10 bytes. The rate is (6+10)*8/2 = 64, not the access-unit sizes.
+	pkts := feed(t, c,
+		block(0, h264PT, true, 1, 0, idrSlice1),
+		block(1, pcmaPT, true, 1, 0, []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}),
+	)
+	if len(pkts) != 2 || len(pkts[0].Data) != 10 || len(pkts[1].Data) != 10 {
+		t.Fatalf("packets = %d, lens %d %d", len(pkts), len(pkts[0].Data), len(pkts[1].Data))
+	}
+	if got := bitrateSinceFirst(c, 2*time.Second); got != 64 {
+		t.Fatalf("bitrate = %d, want 64", got)
+	}
+}
+
+// paddedPCMA is one RTP datagram: 12-byte header, one CSRC, a one-word
+// extension, 5 payload bytes, and 4 padding bytes. The payload length
+// after the header, CSRC, extension, and padding are removed is 5.
+func paddedPCMA() []byte {
+	p := []byte{
+		0xB1, pcmaPT, 0x00, 0x01, // V=2 P X CC=1
+		0x00, 0x00, 0x00, 0x10, // timestamp
+		0x00, 0x00, 0x00, 0x42, // SSRC
+		0x11, 0x22, 0x33, 0x44, // CSRC
+		0x00, 0x00, 0x00, 0x01, // extension profile, length 1
+		0xAA, 0xBB, 0xCC, 0xDD, // extension
+		9, 8, 7, 6, 5, // payload
+		0, 0, 0, 4, // padding, last byte is its length
+	}
+	return p
+}
+
+func testBitrateTCPAndUDP(t *testing.T) {
+	t.Helper()
+	c := testClient()
+	c.bitrate = newBitrateWindow()
+	rtp := paddedPCMA()
+	interleaved := []byte{'$', 2, byte(len(rtp) >> 8), byte(len(rtp))}
+	interleaved = append(interleaved, rtp...)
+	if _, _, err := c.handleBlock(interleaved); err != nil {
+		t.Fatal(err)
+	}
+	// Odd channel is RTCP and must not move the window.
+	rtcp := []byte{'$', 3, 0, 8, 0x80, 201, 0, 1, 0, 0, 0, 0}
+	if _, _, err := c.handleBlock(rtcp); err != nil {
+		t.Fatal(err)
+	}
+	if got := bitrateSinceFirst(c, time.Second); got != 40 {
+		t.Fatalf("after tcp: bitrate = %d, want 40", got)
+	}
+
+	c.udp = newUDPTransport(net.IPv4(192, 0, 2, 1))
+	c.RtspTimeout = time.Second
+	// Rejected before handleRtpPacket: version is not 2.
+	c.udp.packets <- udpPacket{stream: 1, data: make([]byte, 20)}
+	c.udp.packets <- udpPacket{stream: 1, data: append([]byte(nil), rtp...)}
+	if _, err := c.readPacket(); err != nil {
+		t.Fatal(err)
+	}
+	// 5 + 5 bytes over 1s from the first byte = 80. Header and padding stay out.
+	if got := bitrateSinceFirst(c, time.Second); got != 80 {
+		t.Fatalf("after udp: bitrate = %d, want 80", got)
+	}
+}
+
+func testBitrateCodecErrorCounts(t *testing.T) {
+	t.Helper()
+	c := testClient()
+	c.bitrate = newBitrateWindow()
+	// One-byte H.264 payload: the length is known, then the NAL parse fails.
+	rtp := []byte{0x80, h264PT, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0x65}
+	block := []byte{'$', 0, 0, byte(len(rtp))}
+	block = append(block, rtp...)
+	if _, _, err := c.handleBlock(block); err == nil {
+		t.Fatal("short h264 payload returned no error")
+	}
+	if got := bitrateSinceFirst(c, time.Second); got != 8 {
+		t.Fatalf("bitrate = %d, want 8", got)
+	}
+}
+
+func testBitrateSkipsEarlyExits(t *testing.T) {
+	t.Helper()
+	c := testClient()
+	c.bitrate = newBitrateWindow()
+	short := []byte{'$', 0, 0, 4, 0x80, h264PT, 0, 1}
+	if _, _, err := c.handleBlock(short); err == nil {
+		t.Fatal("short rtp returned no error")
+	}
+	c.streams[0].spsChanged = true
+	c.streams[0].ppsChanged = true
+	_, _, err := c.handleBlock(block(0, h264PT, true, 1, 0, idrSlice1))
+	if err != ErrCodecDataChange {
+		t.Fatalf("codec change: %v", err)
+	}
+	if c.bitrate.open {
+		t.Fatal("early exits counted payload")
+	}
+}
+
+func TestBitrateDialWindow(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				io.Copy(io.Discard, conn)
+				conn.Close()
+			}()
+		}
+	}()
+	url := "rtsp://" + ln.Addr().String() + "/cam"
+	c1, err := DialTimeout(url, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c1.Close() })
+	c2, err := DialTimeout(url, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c2.Close() })
+	if c1.bitrate == nil || c2.bitrate == nil || c1.bitrate == c2.bitrate {
+		t.Fatal("Dial did not give each client its own window")
+	}
+	at := time.Unix(1_700_000_000, 0)
+	c1.bitrate.add(1000, at)
+	nc, err := c1.HandleCodecDataChange()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nc.bitrate != c1.bitrate {
+		t.Fatal("HandleCodecDataChange dropped the window")
+	}
+	if got := c1.bitrate.bitrate(at.Add(time.Second)); got != 8000 {
+		t.Fatalf("old client bitrate = %d, want 8000", got)
+	}
+	if got := nc.bitrate.bitrate(at.Add(time.Second)); got != 8000 {
+		t.Fatalf("codec-change client bitrate = %d, want 8000", got)
+	}
+	if got := c2.bitrate.bitrate(at.Add(time.Second)); got != 0 {
+		t.Fatalf("new dial bitrate = %d, want 0", got)
+	}
+}
+
+func TestBitrateConcurrentWithPackets(t *testing.T) {
+	c := testClient()
+	c.bitrate = newBitrateWindow()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		payload := []byte{1, 2, 3, 4}
+		for i := 0; i < 200; i++ {
+			c.handleBlock(block(1, pcmaPT, true, uint16(i), uint32(i*160), payload))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			_ = c.Bitrate()
+		}
+	}()
+	wg.Wait()
+}

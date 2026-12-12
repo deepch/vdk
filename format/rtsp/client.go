@@ -76,7 +76,10 @@ type Client struct {
 	conn *connWithTimeout
 	// wmu serializes writes to conn (requests and WriteRTCP); a pointer
 	// because HandleCodecDataChange copies the Client.
-	wmu         *sync.Mutex
+	wmu *sync.Mutex
+	// bitrate is the session payload window; a pointer for the same
+	// reason as wmu. Nil on a zero Client.
+	bitrate     *bitrateWindow
 	brconn      *bufio.Reader
 	requestUri  string
 	cseq        uint
@@ -159,6 +162,7 @@ func DialTLSTimeout(uri string, timeout time.Duration, config *tls.Config) (self
 	self = &Client{
 		conn:            connt,
 		wmu:             &sync.Mutex{},
+		bitrate:         newBitrateWindow(),
 		brconn:          bufio.NewReaderSize(connt, 256),
 		url:             URL,
 		requestUri:      u2.String(),
@@ -1266,6 +1270,12 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 	if payloadOffset > len(packet) {
 		err = fmt.Errorf("rtp: packet too short")
 		return
+	}
+	// The length is known here, so the byte counts even when the codec
+	// parse below returns an error. ErrCodecDataChange and a short
+	// header returned above and are not counted.
+	if self.client != nil {
+		self.client.countPayload(end - payloadOffset)
 	}
 
 	payload := packet[payloadOffset:]
