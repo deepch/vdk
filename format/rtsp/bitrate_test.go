@@ -50,10 +50,12 @@ func TestBitrate(t *testing.T) {
 			},
 		},
 		{
-			// 7500 * 8 / 60 = 1000
+			// At 60s the first byte has age 60 and is outside. The byte
+			// from 1s remains: 7500 * 8 / 60 = 1000.
 			name: "full window divides by 60",
 			steps: []bitrateStep{
 				{at: 0, add: 7500},
+				{at: time.Second, add: 7500},
 				{at: 60 * time.Second, query: true, want: 1000},
 			},
 		},
@@ -68,14 +70,27 @@ func TestBitrate(t *testing.T) {
 			},
 		},
 		{
-			// At 60s both bytes are inside: 10000 * 8 / 60 = 1333.
-			// At 61s the first has aged out: 5000 * 8 / 60 = 666.
+			// Age 60 is outside. At 60s only the byte from 10s remains:
+			// 5000 * 8 / 60 = 666. At 61s it is still inside.
 			name: "byte older than 60 seconds drops",
 			steps: []bitrateStep{
 				{at: 0, add: 5000},
 				{at: 10 * time.Second, add: 5000},
-				{at: 60 * time.Second, query: true, want: 1333},
+				{at: 60 * time.Second, query: true, want: 666},
 				{at: 61 * time.Second, query: true, want: 666},
+			},
+		},
+		{
+			// A pure query at 60s has already dropped the byte from 0s
+			// (age 60): 5000 * 8 / 60 = 666. Writing into that same slot
+			// must keep the byte from 30s and must not bring 0s back:
+			// 6000 * 8 / 60 = 800.
+			name: "write at 60 seconds keeps only ages 0 through 59",
+			steps: []bitrateStep{
+				{at: 0, add: 5000},
+				{at: 30 * time.Second, add: 5000},
+				{at: 60 * time.Second, query: true, want: 666},
+				{at: 60 * time.Second, add: 1000, query: true, want: 800},
 			},
 		},
 		{
@@ -90,14 +105,58 @@ func TestBitrate(t *testing.T) {
 			},
 		},
 		{
-			// At 60s both bytes count: 18000 * 8 / 60 = 2400.
-			// At 80s only the later byte remains: 9000 * 8 / 60 = 1200.
+			// At 59s both bytes are inside and the divisor is 59s:
+			// 18000 * 8 / 59 = 2440. At 60s the first byte is outside:
+			// 9000 * 8 / 60 = 1200. At 80s the later byte remains.
 			name: "silence in a full window lowers the average",
 			steps: []bitrateStep{
 				{at: 0, add: 9000},
 				{at: 30 * time.Second, add: 9000},
-				{at: 60 * time.Second, query: true, want: 2400},
+				{at: 59 * time.Second, query: true, want: 2440},
+				{at: 60 * time.Second, query: true, want: 1200},
 				{at: 80 * time.Second, query: true, want: 1200},
+			},
+		},
+		{
+			// 2e9 * 8 * 1e9 / 1e9 = 16000000000. The old int64 product
+			// overflows and the rate comes out negative.
+			name: "wide product stays positive",
+			steps: []bitrateStep{
+				{at: 0, add: 2_000_000_000},
+				{at: time.Second, query: true, want: 16_000_000_000},
+			},
+		},
+		{
+			// The second sample is before the window start on the wall
+			// clock, so the window starts over. 100 bytes over 500ms:
+			// 100 * 8 / 0.5 = 1600.
+			name: "wall clock before the window start begins again",
+			steps: []bitrateStep{
+				{at: time.Second + 500*time.Millisecond, add: 5000},
+				{at: time.Second + 100*time.Millisecond, add: 100},
+				{at: time.Second + 600*time.Millisecond, query: true, want: 1600},
+			},
+		},
+		{
+			// 5s is after the start but before the newest second, so the
+			// window starts over. 1000 bytes over 1s = 8000.
+			name: "timestamp before the newest second begins again",
+			steps: []bitrateStep{
+				{at: 0, add: 1000},
+				{at: 10 * time.Second, add: 1000},
+				{at: 5 * time.Second, add: 1000},
+				{at: 6 * time.Second, query: true, want: 8000},
+			},
+		},
+		{
+			// A query before the newest second empties the window, the
+			// same way a pause does. The later second does not come back.
+			name: "query before the newest second clears the window",
+			steps: []bitrateStep{
+				{at: 0, add: 5000},
+				{at: 10 * time.Second, add: 5000},
+				{at: 5 * time.Second, query: true, want: 0},
+				{at: 10 * time.Second, query: true, want: 0},
 			},
 		},
 	}

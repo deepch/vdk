@@ -1,6 +1,8 @@
 package rtsp
 
 import (
+	"math"
+	"math/bits"
 	"sync"
 	"time"
 )
@@ -15,12 +17,14 @@ const rtpBitrateSlots = 60
 // second. The mutex lives here, not in Client: HandleCodecDataChange
 // copies Client, and a copied mutex would split the lock.
 type bitrateWindow struct {
-	mu    sync.Mutex
-	bytes [rtpBitrateSlots]int64
-	sec   [rtpBitrateSlots]int64
-	has   [rtpBitrateSlots]bool
-	start time.Time
-	open  bool
+	mu        sync.Mutex
+	bytes     [rtpBitrateSlots]int64
+	sec       [rtpBitrateSlots]int64
+	has       [rtpBitrateSlots]bool
+	start     time.Time
+	latest    int64
+	open      bool
+	latestSet bool
 }
 
 func newBitrateWindow() *bitrateWindow {
@@ -36,13 +40,16 @@ func bitrateSlot(sec int64) int {
 }
 
 // add records n payload bytes at at. n <= 0 does nothing. A gap that
-// has already dropped every byte starts a new window at at.
+// has already dropped every byte starts a new window at at. A wall
+// time before the window start, or before the newest saved second,
+// starts a new window too.
 func (w *bitrateWindow) add(n int, at time.Time) {
 	if w == nil || n <= 0 {
 		return
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.rewind(at)
 	w.drop(at)
 	if !w.open {
 		w.start = at
@@ -56,10 +63,42 @@ func (w *bitrateWindow) add(n int, at time.Time) {
 		w.has[i] = true
 	}
 	w.bytes[i] += int64(n)
+	if !w.latestSet || sec > w.latest {
+		w.latest = sec
+		w.latestSet = true
+	}
 }
 
-// drop forgets buckets older than the window. Caller holds w.mu.
-// A bucket is still inside on the second it turns 60.
+// rewind starts the window over when at is before the start on the
+// wall clock, or before the newest saved Unix second. Caller holds w.mu.
+// UnixNano is the wall time, so a monotonic reading on at does not hide
+// a step backward.
+func (w *bitrateWindow) rewind(at time.Time) {
+	if !w.open {
+		return
+	}
+	if at.UnixNano() < w.start.UnixNano() || (w.latestSet && at.Unix() < w.latest) {
+		w.clear()
+	}
+}
+
+// clear drops every bucket and closes the window. Caller holds w.mu.
+// The mutex stays put.
+func (w *bitrateWindow) clear() {
+	for i := range w.bytes {
+		w.bytes[i] = 0
+		w.sec[i] = 0
+		w.has[i] = false
+	}
+	w.start = time.Time{}
+	w.latest = 0
+	w.open = false
+	w.latestSet = false
+}
+
+// drop forgets buckets whose age is 60 seconds or more. Caller holds
+// w.mu. Ages 0 through 59 stay. drop runs before add writes, so the
+// slot of an expired second is free before that second is reused.
 func (w *bitrateWindow) drop(now time.Time) {
 	if !w.open {
 		return
@@ -70,7 +109,7 @@ func (w *bitrateWindow) drop(now time.Time) {
 		if !w.has[i] {
 			continue
 		}
-		if nowSec-w.sec[i] > rtpBitrateSlots {
+		if nowSec-w.sec[i] >= rtpBitrateSlots {
 			w.has[i] = false
 			w.bytes[i] = 0
 			continue
@@ -80,8 +119,7 @@ func (w *bitrateWindow) drop(now time.Time) {
 		}
 	}
 	if !alive {
-		w.open = false
-		w.start = time.Time{}
+		w.clear()
 	}
 }
 
@@ -94,6 +132,7 @@ func (w *bitrateWindow) bitrate(at time.Time) int64 {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.rewind(at)
 	w.drop(at)
 	if !w.open {
 		return 0
@@ -112,15 +151,32 @@ func (w *bitrateWindow) bitrate(at time.Time) int64 {
 			continue
 		}
 		age := nowSec - w.sec[i]
-		if age < 0 || age > rtpBitrateSlots {
+		if age < 0 || age >= rtpBitrateSlots {
 			continue
 		}
 		sum += w.bytes[i]
 	}
-	if sum == 0 {
+	return wideRate(sum, elapsed)
+}
+
+// wideRate is sum*8*1e9/elapsed, truncated toward zero. The product is
+// 128 bits wide so a window past about 1.15e9 bytes stays positive.
+// A quotient that does not fit in int64 is MaxInt64; Div64 would panic
+// when the high half is at least the divisor.
+func wideRate(sum int64, elapsed time.Duration) int64 {
+	if sum <= 0 || elapsed <= 0 {
 		return 0
 	}
-	return sum * 8 * int64(time.Second) / int64(elapsed)
+	hi, lo := bits.Mul64(uint64(sum), 8*uint64(time.Second))
+	div := uint64(elapsed)
+	if hi >= div || hi > uint64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	q, _ := bits.Div64(hi, lo, div)
+	if q > uint64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	return int64(q)
 }
 
 // Bitrate returns this session's average RTP payload rate in bits per
@@ -129,9 +185,12 @@ func (w *bitrateWindow) bitrate(at time.Time) int64 {
 // is not counted. Before the first payload byte the result is 0. Until
 // 60 seconds have passed since the first byte of the current window,
 // the result is those bits divided by the elapsed time; after that it
-// is the bytes from the last 60 seconds times 8, divided by 60. A zero
-// elapsed time returns 0. Bitrate may run while ReadPacket runs. Dial
-// starts a new window, and HandleCodecDataChange keeps the current one.
+// is the bytes of age 0 through 59 seconds times 8, divided by 60. A
+// byte whose age is 60 seconds is outside the window. A zero elapsed
+// time returns 0. A wall-clock time before the newest second or before
+// the window start starts a new window. Bitrate may run while
+// ReadPacket runs. Dial starts a new window, and HandleCodecDataChange
+// keeps the current one.
 func (self *Client) Bitrate() int64 {
 	if self == nil || self.bitrate == nil {
 		return 0
