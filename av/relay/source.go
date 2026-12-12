@@ -149,6 +149,24 @@ func (s *rtspSource) Codecs() []av.CodecData {
 	return slices.Clone(s.codecs)
 }
 
+// Bitrate returns the current RTSP client's payload rate in bits per
+// second. HandleCodecDataChange keeps that client's window; Dial
+// starts another.
+func (s *rtspSource) Bitrate() int64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	c := s.c
+	s.mu.Unlock()
+	if c == nil {
+		return 0
+	}
+	return c.Bitrate()
+}
+
+var _ bitrater = (*rtspSource)(nil)
+
 func (s *rtspSource) Packets() <-chan *av.Packet { return s.packets }
 func (s *rtspSource) Signals() <-chan int        { return s.signals }
 

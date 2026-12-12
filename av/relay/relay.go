@@ -226,6 +226,10 @@ type Stream struct {
 	timeOffset time.Duration
 	lastTime   time.Duration
 	haveTime   bool
+
+	// source is the session the worker is reading. Nil when the stream
+	// is not connected. Cleared before that session is closed.
+	source Source
 }
 
 // Name returns the stream name.
@@ -342,6 +346,34 @@ func (s *Stream) Running() bool {
 	return s.running
 }
 
+// bitrater is a Source that reports its session bitrate. SRT and the
+// test fake do not implement it.
+type bitrater interface {
+	Bitrate() int64
+}
+
+// Bitrate returns the connected source's average RTP payload rate in
+// bits per second. Counted bytes are the RTP payload after the header,
+// CSRC, extension, and padding are removed, over a 60-second window.
+// The result is 0 before the first payload byte, when elapsed time is
+// zero, when the stream is not connected, or when the source does not
+// report a bitrate. Until 60 seconds have passed since the first byte
+// of the current window, the result is those bits divided by the
+// elapsed time; after that it is the bytes from the last 60 seconds
+// times 8, divided by 60. Bitrate may run while the session reads.
+// A new dial starts a new window, and a codec change keeps the current
+// one.
+func (s *Stream) Bitrate() int64 {
+	s.mu.Lock()
+	src := s.source
+	s.mu.Unlock()
+	b, ok := src.(bitrater)
+	if !ok {
+		return 0
+	}
+	return b.Bitrate()
+}
+
 // start launches the worker. Caller holds s.mu.
 func (s *Stream) start() {
 	if s.running || s.hub.ctx.Err() != nil {
@@ -404,7 +436,17 @@ func (s *Stream) session(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer src.Close()
+	s.mu.Lock()
+	s.source = src
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		if s.source == src {
+			s.source = nil
+		}
+		s.mu.Unlock()
+		src.Close()
+	}()
 	// The new session's clock starts at 0; continue one frame after the
 	// last packet of the previous one.
 	if s.haveTime {
