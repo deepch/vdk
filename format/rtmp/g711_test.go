@@ -113,13 +113,23 @@ func TestG711Loopback(t *testing.T) {
 				}
 			}
 			c.WriteTrailer()
-			c.Close()
+			// The publish client does not read the server's onStatus.
+			// Close aborts the socket and the server loses what it has
+			// not read yet. CloseWrite finishes the stream instead.
+			tcp, ok := c.NetConn().(*net.TCPConn)
+			if !ok {
+				t.Fatal("publish conn is not TCP")
+			}
+			if err := tcp.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
 			var r result
 			select {
 			case r = <-done:
 			case <-time.After(10 * time.Second):
 				t.Fatal("server did not finish")
 			}
+			c.Close()
 			if r.err != nil {
 				t.Fatal(r.err)
 			}
