@@ -479,7 +479,20 @@ func listen(ctx context.Context, options SRTClientOptions, config gosrt.Config, 
 		ln.Close()
 		return nil, err
 	}
-	client.listener = ln
+	// readLoop is already running and may shut down, which closes the
+	// listener. Publish it under the same lock shutdown takes. If
+	// shutdown already closed done, close the listener here: it never
+	// saw this value.
+	client.mu.Lock()
+	select {
+	case <-client.done:
+		client.mu.Unlock()
+		ln.Close()
+		return client, nil
+	default:
+		client.listener = ln
+		client.mu.Unlock()
+	}
 	go func() {
 		for {
 			req, err := ln.Accept2()
@@ -565,8 +578,11 @@ func (client *SRTClient) shutdown() {
 		close(client.done)
 		client.watchdog.Stop()
 		client.conn.Close()
-		if client.listener != nil {
-			client.listener.Close()
+		client.mu.Lock()
+		ln := client.listener
+		client.mu.Unlock()
+		if ln != nil {
+			ln.Close()
 		}
 	})
 }
