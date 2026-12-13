@@ -127,36 +127,39 @@ func TestBitrate(t *testing.T) {
 			},
 		},
 		{
-			// The second sample is before the window start on the wall
-			// clock, so the window starts over. 100 bytes over 500ms:
-			// 100 * 8 / 0.5 = 1600.
-			name: "wall clock before the window start begins again",
+			// The second sample is before the window start. It is
+			// ignored, and the first sample stays. 5000 bytes over
+			// 100ms: 5000 * 8 / 0.1 = 400000.
+			name: "sample before the window start is ignored",
 			steps: []bitrateStep{
 				{at: time.Second + 500*time.Millisecond, add: 5000},
 				{at: time.Second + 100*time.Millisecond, add: 100},
-				{at: time.Second + 600*time.Millisecond, query: true, want: 1600},
+				{at: time.Second + 600*time.Millisecond, query: true, want: 400000},
 			},
 		},
 		{
-			// 5s is after the start but before the newest second, so the
-			// window starts over. 1000 bytes over 1s = 8000.
-			name: "timestamp before the newest second begins again",
+			// An add at 5s is before the newest byte but does not
+			// discard it. At 10s all three seconds are inside:
+			// 3000 * 8 / 10 = 2400.
+			name: "add before the newest second keeps later bytes",
 			steps: []bitrateStep{
 				{at: 0, add: 1000},
 				{at: 10 * time.Second, add: 1000},
 				{at: 5 * time.Second, add: 1000},
-				{at: 6 * time.Second, query: true, want: 8000},
+				{at: 10 * time.Second, query: true, want: 2400},
 			},
 		},
 		{
-			// A query before the newest second empties the window, the
-			// same way a pause does. The later second does not come back.
-			name: "query before the newest second clears the window",
+			// Bitrate may sample S+0.999 before the packet reader
+			// records S+1. That query must not clear the window, and
+			// the following query returns the same rate:
+			// 2000 * 8 / 1 = 16000.
+			name: "query before the newest second keeps the window",
 			steps: []bitrateStep{
-				{at: 0, add: 5000},
-				{at: 10 * time.Second, add: 5000},
-				{at: 5 * time.Second, query: true, want: 0},
-				{at: 10 * time.Second, query: true, want: 0},
+				{at: 0, add: 1000},
+				{at: time.Second, add: 1000},
+				{at: 999 * time.Millisecond, query: true, want: 16000},
+				{at: time.Second, query: true, want: 16000},
 			},
 		},
 	}
