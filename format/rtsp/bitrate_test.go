@@ -128,13 +128,13 @@ func TestBitrate(t *testing.T) {
 		},
 		{
 			// The second sample is before the window start. It is
-			// ignored, and the first sample stays. 5000 bytes over
-			// 100ms: 5000 * 8 / 0.1 = 400000.
+			// ignored, and the first sample stays. Elapsed is 100ms,
+			// so the divisor is one second: 5000 * 8 / 1 = 40000.
 			name: "sample before the window start is ignored",
 			steps: []bitrateStep{
 				{at: time.Second + 500*time.Millisecond, add: 5000},
 				{at: time.Second + 100*time.Millisecond, add: 100},
-				{at: time.Second + 600*time.Millisecond, query: true, want: 400000},
+				{at: time.Second + 600*time.Millisecond, query: true, want: 40000},
 			},
 		},
 		{
@@ -160,6 +160,28 @@ func TestBitrate(t *testing.T) {
 				{at: time.Second, add: 1000},
 				{at: 999 * time.Millisecond, query: true, want: 16000},
 				{at: time.Second, query: true, want: 16000},
+			},
+		},
+		{
+			// A reader sampled 29.999s while the writer recorded second
+			// 30. The query must not return 0 or clear the window.
+			// 6000 * 8 / 30 = 1600.
+			name: "query at 29.999s after second 30 keeps the window",
+			steps: []bitrateStep{
+				{at: 0, add: 3000},
+				{at: 30 * time.Second, add: 3000},
+				{at: 29*time.Second + 999*time.Millisecond, query: true, want: 1600},
+				{at: 30 * time.Second, query: true, want: 1600},
+			},
+		},
+		{
+			// 125000 bytes read 1ms later is 1e9 bit/s if the divisor is
+			// that millisecond. The divisor is at least one second:
+			// 125000 * 8 / 1 = 1000000.
+			name: "divisor is at least one second",
+			steps: []bitrateStep{
+				{at: 0, add: 125_000},
+				{at: time.Millisecond, query: true, want: 1_000_000},
 			},
 		},
 	}

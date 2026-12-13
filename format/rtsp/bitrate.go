@@ -132,6 +132,10 @@ func (w *bitrateWindow) bitrate(at time.Time) int64 {
 	if elapsed <= 0 {
 		return 0
 	}
+	// A few milliseconds of bytes would otherwise report gigabits.
+	if elapsed < time.Second {
+		elapsed = time.Second
+	}
 	if elapsed > rtpBitrateWindow {
 		elapsed = rtpBitrateWindow
 	}
@@ -175,8 +179,9 @@ func wideRate(sum int64, elapsed time.Duration) int64 {
 // extension, and padding are removed, summed across every track; RTCP
 // is not counted. Before the first payload byte the result is 0. Until
 // 60 seconds have passed since the first byte of the current window,
-// the result is those bits divided by the elapsed time; after that it
-// is the bytes of age 0 through 59 seconds times 8, divided by 60. A
+// the result is those bits divided by the elapsed time, and the
+// divisor is at least one second. After that the result is the bytes
+// of age 0 through 59 seconds times 8, divided by 60. A
 // byte whose age is 60 seconds is outside the window. A zero elapsed
 // time returns 0. Seconds are measured from the first byte with
 // time.Sub, so a wall-clock step does not move them. A query does not
