@@ -355,14 +355,14 @@ type bitrater interface {
 // Bitrate returns the connected source's average RTP payload rate in
 // bits per second. Counted bytes are the RTP payload after the header,
 // CSRC, extension, and padding are removed, over a 60-second window.
-// The result is 0 before the first payload byte, when elapsed time is
-// zero, when the stream is not connected, or when the source does not
-// report a bitrate. Until 60 seconds have passed since the first byte
-// of the current window, the result is those bits divided by the
-// elapsed time; after that it is the bytes from the last 60 seconds
-// times 8, divided by 60. Bitrate may run while the session reads.
-// A new dial starts a new window, and a codec change keeps the current
-// one.
+// The result is 0 before the first payload byte, when no time has
+// passed since that byte, when the stream is not connected, or when
+// the source does not report a bitrate. Until 60 seconds have passed
+// since the first byte of the current window, the result is those bits
+// divided by the elapsed time, and that divisor is at least one second.
+// After that it is the bytes of age 0 through 59 seconds times 8,
+// divided by 60. Bitrate may run while the session reads. A new dial
+// starts a new window, and a codec change keeps the current one.
 func (s *Stream) Bitrate() int64 {
 	s.mu.Lock()
 	src := s.source

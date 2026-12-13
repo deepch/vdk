@@ -4,12 +4,14 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 // bitrateStep is one moment in a window. add and query at the same
-// time add first: elapsed zero must return 0, not panic.
+// time add first. No time has passed yet, so the rate is 0. A later
+// instant in that first second uses a one-second divisor.
 type bitrateStep struct {
 	at    time.Duration
 	add   int
@@ -36,7 +38,10 @@ func TestBitrate(t *testing.T) {
 			nilWindow: true,
 		},
 		{
-			name: "bytes at elapsed zero",
+			// The query is the same instant as the first byte, so no
+			// time has passed and the rate is 0. One millisecond later
+			// the divisor is one second.
+			name: "no time elapsed since the first byte",
 			steps: []bitrateStep{
 				{at: 0, add: 1000, query: true, want: 0},
 			},
@@ -118,12 +123,21 @@ func TestBitrate(t *testing.T) {
 			},
 		},
 		{
-			// 2e9 * 8 * 1e9 / 1e9 = 16000000000. The old int64 product
-			// overflows and the rate comes out negative.
-			name: "wide product stays positive",
+			// 2e9 * 8 * 1000 / 1000 = 16000000000. The product fits in
+			// int64. sum*8*1000 overflows only around 1e15 bytes.
+			name: "two billion bytes stays in int64",
 			steps: []bitrateStep{
 				{at: 0, add: 2_000_000_000},
 				{at: time.Second, query: true, want: 16_000_000_000},
+			},
+		},
+		{
+			// 1000 * 8 * 1000 / 1500 = 5333. Dividing the same bytes by
+			// the nanosecond count would be 5331.
+			name: "rate divides by elapsed milliseconds",
+			steps: []bitrateStep{
+				{at: 0, add: 1000},
+				{at: 1500*time.Millisecond + 500*time.Microsecond, query: true, want: 5333},
 			},
 		},
 		{
@@ -393,6 +407,55 @@ func TestBitrateDialWindow(t *testing.T) {
 	}
 	if got := c2.bitrate.bitrate(at.Add(time.Second)); got != 0 {
 		t.Fatalf("new dial bitrate = %d, want 0", got)
+	}
+}
+
+// One writer and four readers share the real clock. A query must not
+// clear the window, so a reader that has already seen a positive rate
+// does not later see 0.
+func TestBitrateOneWriterFourReaders(t *testing.T) {
+	c := testClient()
+	c.bitrate = newBitrateWindow()
+	c.countPayload(1000)
+	time.Sleep(2 * time.Millisecond)
+	if got := c.Bitrate(); got == 0 {
+		t.Fatal("preload bitrate is 0")
+	}
+	deadline := time.Now().Add(100 * time.Millisecond)
+	var wg sync.WaitGroup
+	var cleared atomic.Int64
+	wg.Add(5)
+	go func() {
+		defer wg.Done()
+		payload := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+		var seq uint16 = 1
+		for time.Now().Before(deadline) {
+			c.handleBlock(block(1, pcmaPT, true, seq, uint32(seq)*160, payload))
+			seq++
+		}
+	}()
+	for i := 0; i < 4; i++ {
+		go func() {
+			defer wg.Done()
+			var seen bool
+			for time.Now().Before(deadline) {
+				got := c.Bitrate()
+				if got > 0 {
+					seen = true
+					continue
+				}
+				if seen {
+					cleared.Add(1)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if n := cleared.Load(); n != 0 {
+		t.Fatalf("a reader saw 0 after a positive rate, %d times", n)
+	}
+	if got := c.Bitrate(); got == 0 {
+		t.Fatal("bitrate is 0 after the writer ran")
 	}
 }
 
