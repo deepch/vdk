@@ -1353,12 +1353,7 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 		}
 
 	case av.AAC:
-		if len(payload) < 4 {
-			err = fmt.Errorf("rtp: aac packet too short")
-			return
-		}
-		payload = payload[4:] // TODO: remove this hack
-		self.out = append(self.out, frame{data: append([]byte(nil), payload...), ts: timestamp})
+		return self.handleAACPayload(timestamp, packet[payloadOffset:end])
 
 	default:
 		self.out = append(self.out, frame{data: append([]byte(nil), payload...), ts: timestamp})
