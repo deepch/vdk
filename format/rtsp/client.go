@@ -82,6 +82,7 @@ type Client struct {
 	bitrate     *bitrateWindow
 	brconn      *bufio.Reader
 	requestUri  string
+	setupBase   *url.URL
 	cseq        uint
 	streams     []*Stream
 	streamsintf []av.CodecData
@@ -726,12 +727,14 @@ func (self *Client) Setup(idx []int) (err error) {
 	for i, si := range idx {
 		self.setupMap[si] = i
 
-		uri := ""
 		control := self.streams[si].Sdp.Control
-		if strings.HasPrefix(control, "rtsp://") {
-			uri = control
-		} else {
-			uri = self.requestUri + "/" + control
+		ref, parseErr := url.Parse(control)
+		if parseErr != nil {
+			return fmt.Errorf("rtsp: invalid control URI: %w", parseErr)
+		}
+		uri := control
+		if !ref.IsAbs() {
+			uri = self.setupBase.ResolveReference(ref).String()
 		}
 		err = self.setupStream(si, uri)
 		if errors.Is(err, errTransportUnsupported) && i == 0 && self.udp == nil {
@@ -812,6 +815,38 @@ func md5hash(s string) string {
 	return hex.EncodeToString(h[:])
 }
 
+// setupBaseURL resolves DESCRIBE metadata without changing the session URI.
+func setupBaseURL(request string, headers textproto.MIMEHeader) (*url.URL, error) {
+	base, err := url.Parse(request)
+	if err != nil {
+		return nil, err
+	}
+	for _, key := range []string{"Content-Base", "Content-Location"} {
+		value := headers.Get(key)
+		if value == "" {
+			continue
+		}
+		ref, err := url.Parse(value)
+		if err != nil || (key == "Content-Base" && !ref.IsAbs()) {
+			continue
+		}
+		u := base.ResolveReference(ref)
+		if u.Host != "" && (u.Scheme == "rtsp" || u.Scheme == "rtsps") {
+			u.User = nil
+			return u, nil
+		}
+	}
+	base.User = nil
+	// Historically a track under /live is requested as /live/track.
+	if !strings.HasSuffix(base.EscapedPath(), "/") {
+		if base.RawPath != "" {
+			base.RawPath += "/"
+		}
+		base.Path += "/"
+	}
+	return base, nil
+}
+
 func (self *Client) Describe() (streams []sdp.Media, err error) {
 	var res Response
 
@@ -836,6 +871,10 @@ func (self *Client) Describe() (streams []sdp.Media, err error) {
 		return
 	}
 
+	self.setupBase, err = setupBaseURL(self.requestUri, res.Headers)
+	if err != nil {
+		return
+	}
 	body := string(res.Body)
 
 	if self.DebugRtsp {
