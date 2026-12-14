@@ -56,7 +56,7 @@ type Client struct {
 
 	RtspTimeout         time.Duration
 	RtpTimeout          time.Duration
-	RtpKeepAliveTimeout time.Duration
+	RtpKeepAliveTimeout time.Duration // Positive values override the server Session timeout.
 	rtpKeepaliveTimer   time.Time
 
 	// TransportUDP asks for RTP over UDP from the start. Without it the
@@ -93,8 +93,11 @@ type Client struct {
 	streams     []*Stream
 	streamsintf []av.CodecData
 	probed      []av.Packet
-	session     string
 	body        io.Reader
+
+	session        string
+	sessionTimeout time.Duration
+	sessionFrozen  bool
 }
 
 type Request struct {
@@ -280,10 +283,7 @@ func (self *Client) Streams() (streams []av.CodecData, err error) {
 }
 
 func (self *Client) SendRtpKeepalive() (err error) {
-	period := self.RtpKeepAliveTimeout
-	if period <= 0 && self.udp != nil {
-		period = udpKeepAlive
-	}
+	period := self.keepAliveInterval()
 	if period > 0 {
 		if self.rtpKeepaliveTimer.IsZero() {
 			self.rtpKeepaliveTimer = time.Now()
@@ -434,13 +434,8 @@ func (self *Client) parseHeaders(b []byte) (statusCode int, headers textproto.MI
 }
 
 func (self *Client) handleResp(res *Response) (err error) {
-	if res.StatusCode == 302 {
-		return nil
-	}
-	if sess := res.Headers.Get("Session"); sess != "" && self.session == "" {
-		if fields := strings.Split(sess, ";"); len(fields) > 0 {
-			self.session = fields[0]
-		}
+	if !self.sessionFrozen && res.StatusCode >= 200 && res.StatusCode < 300 {
+		self.updateSession(res.Headers.Get("Session"))
 	}
 	if res.StatusCode == 401 {
 		if err = self.handle401(res); err != nil {
@@ -834,17 +829,21 @@ func (self *Client) setupStream(si int, uri string) (err error) {
 	if self.session != "" {
 		req.Header = append(req.Header, "Session: "+self.session)
 	}
-	if err = self.WriteRequest(req); err != nil {
-		return
-	}
-	res, err := self.ReadResponse()
+	seq, err := self.writeRequest(req)
 	if err != nil {
-		return
+		return err
 	}
-	switch {
-	case res.StatusCode == 461:
+	res, err := self.waitSetup(seq)
+	if err != nil {
+		return err
+	}
+	if res.StatusCode == 461 {
 		return errTransportUnsupported
-	case res.StatusCode >= 300:
+	}
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		if err := self.handleResp(&res); err != nil {
+			return err
+		}
 		return fmt.Errorf("rtsp: SETUP %s: status %d", uri, res.StatusCode)
 	}
 	if self.udp != nil {
@@ -854,10 +853,46 @@ func (self *Client) setupStream(si int, uri string) (err error) {
 		}
 		serverRTP, serverRTCP := serverPorts(transport)
 		self.udp.start(si, rtp, rtcp, serverRTP, serverRTCP)
-	} else {
-		return self.bindChannels(si, pair, res.Headers.Get("Transport"))
+	} else if err := self.bindChannels(si, pair, res.Headers.Get("Transport")); err != nil {
+		return err
 	}
-	return
+	// Only an accepted transport can establish or update the session.
+	return self.handleResp(&res)
+}
+
+// waitSetup defers response side effects until transport validation.
+// Some devices omit CSeq on SETUP. Accept that legacy response when
+// the single outstanding request cannot be contradicted by a CSeq.
+func (self *Client) waitSetup(seq uint) (Response, error) {
+	if self.RtspTimeout > 0 {
+		self.conn.readLimit = time.Now().Add(self.RtspTimeout)
+		defer func() {
+			self.conn.readLimit = time.Time{}
+			self.conn.SetReadDeadline(time.Time{})
+		}()
+	}
+	for {
+		if d := self.conn.readLimit; !d.IsZero() && !time.Now().Before(d) {
+			return Response{}, fmt.Errorf("rtsp: SETUP: %w", os.ErrDeadlineExceeded)
+		}
+		res, err := self.pollRaw()
+		if err != nil {
+			return Response{}, fmt.Errorf("rtsp: SETUP: %w", err)
+		}
+		if len(res.Block) > 0 || (res.StatusCode >= 100 && res.StatusCode < 200) {
+			continue
+		}
+		if values := res.Headers.Values("CSeq"); len(values) != 0 {
+			got, err := strconv.ParseUint(values[0], 10, 64)
+			if err != nil || len(values) != 1 {
+				return Response{}, fmt.Errorf("rtsp: SETUP: invalid CSeq")
+			}
+			if got != uint64(seq) {
+				continue
+			}
+		}
+		return res, nil
+	}
 }
 
 func (self *Client) freeChannelPair(si int) (channelPair, error) {
@@ -968,38 +1003,10 @@ func (b controlBase) resolve(ref *url.URL) string {
 }
 
 func (self *Client) Describe() (streams []sdp.Media, err error) {
-	var res Response
-
-	for attempts, hops := 0, 0; attempts < 2; {
-		req := Request{
-			Method: "DESCRIBE",
-			Uri:    self.requestUri,
-			Header: []string{"Accept: application/sdp"},
-		}
-		if err = self.WriteRequest(req); err != nil {
-			return
-		}
-		if res, err = self.ReadResponse(); err != nil {
-			return
-		}
-		if res.StatusCode == 302 {
-			if err = self.followRedirect(res, hops); err != nil {
-				return
-			}
-			hops++
-			attempts = 0
-			continue
-		}
-		attempts++
-		if res.StatusCode == 200 {
-			break
-		}
+	res, err := self.handshake(Request{Method: "DESCRIBE", Header: []string{"Accept: application/sdp"}})
+	if err != nil {
+		return nil, err
 	}
-	if res.ContentLength == 0 {
-		err = fmt.Errorf("rtsp: Describe failed, StatusCode=%d", res.StatusCode)
-		return
-	}
-
 	self.setupBase, err = setupBaseURL(self.requestUri, res.Headers)
 	if err != nil {
 		return
@@ -1032,28 +1039,13 @@ func (self *Client) Describe() (streams []sdp.Media, err error) {
 }
 
 func (self *Client) Options() error {
-	for hops := 0; ; hops++ {
-		req := Request{Method: "OPTIONS", Uri: self.requestUri}
-		if self.session != "" {
-			req.Header = append(req.Header, "Session: "+self.session)
-		}
-		if err := self.WriteRequest(req); err != nil {
-			return err
-		}
-		res, err := self.ReadResponse()
-		if err != nil {
-			return err
-		}
-		if res.StatusCode != 302 {
-			if self.stage < stageOptionsDone {
-				self.stage = stageOptionsDone
-			}
-			return nil
-		}
-		if err := self.followRedirect(res, hops); err != nil {
-			return err
-		}
+	if _, err := self.handshake(Request{Method: "OPTIONS"}); err != nil {
+		return err
 	}
+	if self.stage < stageOptionsDone {
+		self.stage = stageOptionsDone
+	}
+	return nil
 }
 
 func (self *Client) HandleCodecDataChange() (_newcli *Client, err error) {
@@ -1406,13 +1398,14 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 		|                             ....                              |
 		+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 	*/
-	if len(packet) < 8 {
+	if len(packet) < 12 {
+		self.aacPartial = aacFragmentState{}
 		err = fmt.Errorf("rtp: packet too short")
 		return
 	}
 
 	timestamp := binary.BigEndian.Uint32(packet[4:8])
-	if self.ssrc != nil && len(packet) >= 12 {
+	if self.ssrc != nil {
 		self.ssrc.Store(1<<32 | uint64(binary.BigEndian.Uint32(packet[8:12])))
 	}
 
@@ -1544,7 +1537,9 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 		}
 
 	case av.AAC:
-		return self.handleAACPayload(timestamp, packet[payloadOffset:end])
+		seq := binary.BigEndian.Uint16(packet[2:4])
+		ssrc := binary.BigEndian.Uint32(packet[8:12])
+		return self.handleAACPayload(timestamp, seq, ssrc, packet[1]&0x80 != 0, packet[payloadOffset:end])
 
 	default:
 		self.out = append(self.out, frame{data: append([]byte(nil), payload...), ts: timestamp})
@@ -1578,6 +1573,8 @@ func (self *Client) Play() (err error) {
 		}
 		return err
 	}
+	// Freeze negotiated values before the UDP reader can process replies concurrently.
+	self.sessionFrozen = true
 	if self.udp != nil {
 		// The control connection now belongs to the keep-alive reader.
 		go self.drainRTSP()

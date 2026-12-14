@@ -35,6 +35,7 @@ type Stream struct {
 	// set when the codec cannot be depacketized; such a stream is not set up
 	unsupported  bool
 	aacConfigErr error
+	aacPartial   aacFragmentState
 
 	// H.264/H.265 access unit being assembled: every slice NAL unit of one
 	// picture, which share an RTP timestamp. It is complete at the RTP

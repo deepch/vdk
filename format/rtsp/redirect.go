@@ -56,7 +56,9 @@ func (c *Client) followRedirect(res Response, hops int) error {
 		return err
 	}
 
-	c.wmu.Lock()
+	if c.wmu != nil {
+		c.wmu.Lock()
+	}
 	old := c.conn
 	if same {
 		next.url.User = c.url.User
@@ -66,12 +68,16 @@ func (c *Client) followRedirect(res Response, hops int) error {
 	}
 	c.authHeaders = nil
 	c.session = ""
+	c.sessionTimeout = 0
+	c.sessionFrozen = false
 	c.rtpKeepaliveTimer = time.Time{}
 	c.conn, c.brconn = next.conn, next.brconn
 	c.url, c.requestUri = next.url, next.requestUri
 	c.tlsConfig = next.tlsConfig
 	c.redirected = true
-	c.wmu.Unlock()
+	if c.wmu != nil {
+		c.wmu.Unlock()
+	}
 	old.Close()
 	return nil
 }
