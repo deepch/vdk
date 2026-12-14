@@ -5,7 +5,9 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -168,5 +170,29 @@ func TestShutdownTeardownError(t *testing.T) {
 	}
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A 401 can pass poll's stopping check just before Close starts TEARDOWN.
+// Let the UDP control reader parse a challenge while the peer drains the
+// outgoing request without answering it.
+func TestShutdownUDPChallenge(t *testing.T) {
+	const challenge = "RTSP/1.0 401 Unauthorized\r\nCSeq: 1\r\nWWW-Authenticate: Digest realm=\"cam\", nonce=\"test\"\r\n\r\n"
+	for range 32 {
+		c, peer := shutdownClient(t)
+		c.url = &url.URL{User: url.UserPassword("viewer", "test")}
+		c.udp = newUDPTransport(net.IPv4(127, 0, 0, 1))
+		c.conn.readers.Go(c.drainRTSP)
+		if _, err := io.WriteString(peer, challenge); err != nil {
+			t.Fatal(err)
+		}
+		wire := make(chan string, 1)
+		go func() { data, _ := io.ReadAll(peer); wire <- string(data) }()
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if got := <-wire; !strings.HasPrefix(got, "TEARDOWN rtsp://cam/live RTSP/1.0\r\n") {
+			t.Fatalf("request = %q", got)
+		}
 	}
 }

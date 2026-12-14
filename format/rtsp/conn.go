@@ -12,6 +12,7 @@ type connWithTimeout struct {
 	readLimit time.Time
 	net.Conn
 
+	authMu                  sync.Mutex
 	wmu                     sync.Mutex // serializes RTSP requests and interleaved RTCP
 	cseq                    uint
 	stopping                atomic.Bool

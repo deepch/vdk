@@ -71,7 +71,7 @@ type Client struct {
 	setupMap []int
 	channels []channelPair // indexed by SDP stream, immutable after TCP SETUP
 
-	authHeaders func(method string) []string
+	authHeaders func(method string) []string // guarded by conn.authMu
 
 	url  *url.URL
 	conn *connWithTimeout
@@ -324,8 +324,13 @@ func (self *Client) writeRequestLocked(req Request, final bool) (seq uint, err e
 	fmt.Fprintf(buf, "%s %s RTSP/1.0\r\n", req.Method, req.Uri)
 	fmt.Fprintf(buf, "CSeq: %d\r\n", seq)
 
-	if self.authHeaders != nil {
-		headers := self.authHeaders(req.Method)
+	// The UDP reader may publish a 401 challenge during shutdown.
+	// Snapshot the function without holding authMu across callbacks or I/O.
+	c.authMu.Lock()
+	auth := self.authHeaders
+	c.authMu.Unlock()
+	if auth != nil {
+		headers := auth(req.Method)
 		for _, s := range headers {
 			io.WriteString(buf, s)
 			io.WriteString(buf, "\r\n")
@@ -513,7 +518,7 @@ func (self *Client) handle401(res *Response) (err error) {
 			username = self.url.User.Username()
 			password, _ = self.url.User.Password()
 
-			self.authHeaders = func(method string) []string {
+			auth := func(method string) []string {
 				var headers []string
 				if nonce == "" {
 					headers = []string{
@@ -529,6 +534,9 @@ func (self *Client) handle401(res *Response) (err error) {
 				}
 				return headers
 			}
+			self.conn.authMu.Lock()
+			self.authHeaders = auth
+			self.conn.authMu.Unlock()
 		}
 	}
 
@@ -1068,7 +1076,13 @@ func (self *Client) Options() (err error) {
 
 func (self *Client) HandleCodecDataChange() (_newcli *Client, err error) {
 	newcli := &Client{}
+	if self.conn != nil {
+		self.conn.authMu.Lock()
+	}
 	*newcli = *self
+	if self.conn != nil {
+		self.conn.authMu.Unlock()
+	}
 
 	newcli.streams = []*Stream{}
 	for _, stream := range self.streams {
