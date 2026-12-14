@@ -3,6 +3,7 @@ package rtsp
 import (
 	"encoding/binary"
 	"fmt"
+	"net"
 
 	"github.com/pion/rtcp"
 )
@@ -30,6 +31,9 @@ func (self *Client) WriteRTCP(idx int8, data []byte) error {
 	if len(data) < 4 || len(data) > 65535 || data[0]>>6 != 2 {
 		return fmt.Errorf("rtsp: not an RTCP packet (%d bytes)", len(data))
 	}
+	if self.conn != nil && self.conn.stopping.Load() {
+		return net.ErrClosed
+	}
 	if self.udp != nil {
 		return self.udp.writeRTCP(si, data)
 	}
@@ -37,11 +41,9 @@ func (self *Client) WriteRTCP(idx int8, data []byte) error {
 	frame[0], frame[1] = '$', self.channels[si].rtcp
 	binary.BigEndian.PutUint16(frame[2:], uint16(len(data)))
 	frame = append(frame, data...)
-	if self.wmu != nil {
-		self.wmu.Lock()
-		defer self.wmu.Unlock()
-	}
-	_, err := self.conn.Write(frame)
+	self.conn.wmu.Lock()
+	defer self.conn.wmu.Unlock()
+	_, err := self.conn.write(frame, self.RtspTimeout)
 	return err
 }
 

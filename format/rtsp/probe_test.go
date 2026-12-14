@@ -9,7 +9,6 @@ import (
 	"net"
 	"os"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
@@ -21,7 +20,6 @@ func probeClient(t *testing.T, data []byte) *Client {
 	go io.Copy(io.Discard, b)
 	c.conn = &connWithTimeout{Conn: a}
 	c.brconn = bufio.NewReader(bytes.NewReader(data))
-	c.wmu = new(sync.Mutex)
 	c.setupIdx = []int{0, 1}
 	c.stage = stageWaitCodecData
 	return c
@@ -117,17 +115,17 @@ func TestProbeKeepalive(t *testing.T) {
 	if _, err := c.Streams(); err != nil {
 		t.Fatal(err)
 	}
-	if c.cseq == 0 {
+	if c.conn.cseq == 0 {
 		t.Error("no OPTIONS during probe")
 	}
 	for _, first := range []byte{1, 5} {
-		before := c.cseq
+		before := c.conn.cseq
 		time.Sleep(5 * c.RtpKeepAliveTimeout)
 		pkt, err := c.ReadPacket()
 		if err != nil || len(pkt.Data) == 0 || pkt.Data[0] != first {
 			t.Fatalf("replayed packet %v, %v", pkt, err)
 		}
-		if c.cseq != before+1 {
+		if c.conn.cseq != before+1 {
 			t.Errorf("expected one OPTIONS while replaying packet %d", first)
 		}
 	}
