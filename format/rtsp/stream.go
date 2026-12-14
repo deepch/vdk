@@ -16,6 +16,8 @@ type Stream struct {
 
 	// h264 and h265
 	fuStarted  bool
+	fuNextSeq  uint16 // H264 FU-A only
+	fuSSRC     uint32 // H264 FU-A only
 	fuBuffer   []byte
 	vps        []byte // h265 only
 	sps        []byte
