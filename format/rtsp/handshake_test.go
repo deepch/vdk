@@ -149,31 +149,18 @@ func TestHandshakeEarlyBlock(t *testing.T) {
 func TestHandshakeRedirect(t *testing.T) {
 	for _, options := range []bool{false, true} {
 		t.Run(fmt.Sprintf("options=%v", options), func(t *testing.T) {
-			ln, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
+			replies := []string{fmt.Sprintf("200 OK\r\nContent-Length: %d\r\n\r\n%s", len(handshakeSDP), handshakeSDP)}
+			if options {
+				replies = append([]string{"200 OK\r\n\r\n"}, replies...)
 			}
-			defer ln.Close()
-			uri := "rtsp://" + ln.Addr().String() + "/new"
-			c := handshakeClient(t, handshakeReply(302, "1", "Location: "+uri+"\r\nSession: wrong\r\n", ""))
+			base, requests := redirectServer(t, replies)
+			uri := base + "/new"
+			stale := handshakeReply(302, "9", "Location: %zz\r\nSession: wrong\r\n", "")
+			c := handshakeClient(t, stale+handshakeReply(302, "1", "Location: "+uri+"\r\nSession: wrong\r\n", ""))
 			defer c.Close()
-			go func() {
-				conn, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				defer conn.Close()
-				r := textproto.NewReader(bufio.NewReader(conn))
-				line, err := r.ReadLine()
-				if err != nil || line != "DESCRIBE "+uri+" RTSP/1.0" {
-					return
-				}
-				h, err := r.ReadMIMEHeader()
-				if err != nil {
-					return
-				}
-				fmt.Fprint(conn, handshakeReply(200, h.Get("CSeq"), "", handshakeSDP))
-			}()
+			c.session = "old"
+			c.sessionTimeout = time.Minute
+			c.sessionFrozen = true
 			if options {
 				if err := c.Options(); err != nil {
 					t.Fatal(err)
@@ -181,6 +168,18 @@ func TestHandshakeRedirect(t *testing.T) {
 			}
 			if streams, err := c.Describe(); err != nil || len(streams) != 1 || c.session != "" {
 				t.Fatalf("streams=%v err=%v session=%q", streams, err, c.session)
+			}
+			if c.sessionTimeout != 0 || c.sessionFrozen {
+				t.Fatal("stale session state")
+			}
+			for _, method := range []string{"OPTIONS", "DESCRIBE"} {
+				if method == "OPTIONS" && !options {
+					continue
+				}
+				req := <-requests
+				if req.line != method+" "+uri+" RTSP/1.0" || req.header.Get("Session") != "" {
+					t.Fatalf("unexpected request %v", req)
+				}
 			}
 		})
 	}
@@ -193,5 +192,50 @@ func TestHandshakeRejectedAuth(t *testing.T) {
 	var status *StatusError
 	if !errors.As(err, &status) || status.StatusCode != 401 || c.stage != 0 || c.cseq != 2 {
 		t.Fatalf("err=%v stage=%d seq=%d", err, c.stage, c.cseq)
+	}
+}
+
+func TestHandshakeRedirectFailureStatus(t *testing.T) {
+	for _, method := range []string{"OPTIONS", "DESCRIBE"} {
+		t.Run(method, func(t *testing.T) {
+			bad := fmt.Sprintf("403 Forbidden\r\nSession: wrong;timeout=42\r\nContent-Length: %d\r\n\r\n%s", len(handshakeSDP), handshakeSDP)
+			base, requests := redirectServer(t, []string{moved("/next")}, []string{bad, bad})
+			c := redirectDial(t, base)
+			var err error
+			want := 2
+			if method == "OPTIONS" {
+				err = c.Options()
+			} else {
+				_, err = c.Describe()
+				want++
+			}
+			var status *StatusError
+			if !errors.As(err, &status) || status.Method != method || status.StatusCode != 403 || len(requests) != want {
+				t.Fatalf("err=%v requests=%d", err, len(requests))
+			}
+			if c.stage != 0 || len(c.streams) != 0 || c.session != "" || c.sessionTimeout != 0 {
+				t.Fatal("failed response applied")
+			}
+		})
+	}
+}
+
+func TestHandshakeRedirectDescribeAuthBudget(t *testing.T) {
+	const challenge = "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\n\r\n"
+	ok := fmt.Sprintf("200 OK\r\nContent-Length: %d\r\n\r\n%s", len(handshakeSDP), handshakeSDP)
+	// A 302 on the authenticated retry must still be followed. The new
+	// target gets one fresh challenge and cannot extend the retry budget.
+	base, requests := redirectServer(t, []string{challenge, moved("/next")}, []string{challenge, challenge, ok})
+	c := redirectDial(t, base)
+	_, err := c.Describe()
+	var status *StatusError
+	if !errors.As(err, &status) || status.StatusCode != 401 || c.stage != 0 || len(requests) != 4 {
+		t.Fatalf("err=%v stage=%d requests=%d", err, c.stage, len(requests))
+	}
+	for i := range 4 {
+		req := <-requests
+		if (req.header.Get("Authorization") != "") != (i%2 == 1) {
+			t.Fatalf("unexpected authorization on request %d", i+1)
+		}
 	}
 }

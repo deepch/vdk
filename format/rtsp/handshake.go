@@ -59,11 +59,17 @@ func (self *Client) roundTrip(req Request) (Response, error) {
 	}
 }
 
-// handshake keeps the original request budgets. OPTIONS may establish
-// authentication or redirect the subsequent DESCRIBE without another OPTIONS.
+// A redirect starts a fresh DESCRIBE retry budget at the new URI.
+// OPTIONS can establish authentication for the following DESCRIBE.
 func (self *Client) handshake(req Request) (Response, error) {
-	for attempt := 1; ; attempt++ {
+	for hops, attempt := 0, 1; ; {
 		req.Uri = self.requestUri
+		if req.Method == "OPTIONS" {
+			req.Header = nil
+			if self.session != "" {
+				req.Header = []string{"Session: " + self.session}
+			}
+		}
 		res, err := self.roundTrip(req)
 		if err != nil {
 			return Response{}, err
@@ -75,29 +81,30 @@ func (self *Client) handshake(req Request) (Response, error) {
 			return res, self.handleResp(&res)
 		}
 		status := &StatusError{Method: req.Method, StatusCode: res.StatusCode}
+		if res.StatusCode == 302 {
+			if err := self.followRedirect(res, hops); err != nil {
+				return Response{}, fmt.Errorf("%w: %w", status, err)
+			}
+			hops++
+			attempt = 1
+			continue
+		}
 		if attempt == 2 {
 			return Response{}, status
 		}
-		switch res.StatusCode {
-		case 401:
-			if err = self.handle401(&res); err != nil {
+		if res.StatusCode == 401 {
+			if err := self.handle401(&res); err != nil {
 				return Response{}, fmt.Errorf("%w: %w", status, err)
 			}
 			if self.authHeaders == nil {
 				return Response{}, status
 			}
-		case 302:
-			if err = self.handle302(&res); err != nil {
-				return Response{}, fmt.Errorf("%w: %w", status, err)
+			if req.Method == "OPTIONS" {
+				return res, nil
 			}
-		default:
-			if req.Method == "DESCRIBE" {
-				continue
-			}
+		} else if req.Method != "DESCRIBE" {
 			return Response{}, status
 		}
-		if req.Method == "OPTIONS" {
-			return res, nil
-		}
+		attempt++
 	}
 }

@@ -74,8 +74,11 @@ type Client struct {
 
 	authHeaders func(method string) []string
 
-	url  *url.URL
-	conn *connWithTimeout
+	dialTimeout time.Duration
+	tlsConfig   *tls.Config
+	redirected  bool
+	url         *url.URL
+	conn        *connWithTimeout
 	// wmu serializes writes to conn (requests and WriteRTCP); a pointer
 	// because HandleCodecDataChange copies the Client.
 	wmu *sync.Mutex
@@ -128,12 +131,9 @@ func DialTLSTimeout(uri string, timeout time.Duration, config *tls.Config) (self
 	}
 	secure := URL.Scheme == "rtsps"
 
-	if _, _, err := net.SplitHostPort(URL.Host); err != nil {
-		if secure {
-			URL.Host = URL.Host + ":322"
-		} else {
-			URL.Host = URL.Host + ":554"
-		}
+	defaultRTSPPort(URL)
+	if config != nil {
+		config = config.Clone()
 	}
 
 	dailer := net.Dialer{Timeout: timeout}
@@ -144,8 +144,6 @@ func DialTLSTimeout(uri string, timeout time.Duration, config *tls.Config) (self
 	if secure {
 		if config == nil {
 			config = &tls.Config{}
-		} else {
-			config = config.Clone()
 		}
 		if config.ServerName == "" {
 			config.ServerName = URL.Hostname()
@@ -168,6 +166,8 @@ func DialTLSTimeout(uri string, timeout time.Duration, config *tls.Config) (self
 	connt := &connWithTimeout{Conn: conn}
 
 	self = &Client{
+		dialTimeout:     timeout,
+		tlsConfig:       config,
 		conn:            connt,
 		wmu:             &sync.Mutex{},
 		bitrate:         newBitrateWindow(),
@@ -345,7 +345,7 @@ func (self *Client) writeRequest(req Request) (seq uint, err error) {
 
 	bufout := buf.Bytes()
 
-	if self.DebugRtsp {
+	if self.DebugRtsp && !self.redirected {
 		fmt.Print("> ", string(bufout))
 	}
 
@@ -437,42 +437,12 @@ func (self *Client) handleResp(res *Response) (err error) {
 	if !self.sessionFrozen && res.StatusCode >= 200 && res.StatusCode < 300 {
 		self.updateSession(res.Headers.Get("Session"))
 	}
-	if res.StatusCode == 302 {
-		if err = self.handle302(res); err != nil {
-			return
-		}
-	}
 	if res.StatusCode == 401 {
 		if err = self.handle401(res); err != nil {
 			return
 		}
 	}
 	return
-}
-
-func (self *Client) handle302(res *Response) (err error) {
-	/*
-		RTSP/1.0 200 OK
-		CSeq: 302
-	*/
-	newLocation := res.Headers.Get("Location")
-	fmt.Printf("\tRedirecting stream to other location: %s\n", newLocation)
-
-	err = self.Close()
-	if err != nil {
-		return err
-	}
-
-	newConnect, err := Dial(newLocation)
-	if err != nil {
-		return err
-	}
-
-	self.requestUri = newLocation
-	self.conn = newConnect.conn
-	self.brconn = newConnect.brconn
-
-	return err
 }
 
 func (self *Client) handle401(res *Response) (err error) {
@@ -1068,16 +1038,14 @@ func (self *Client) Describe() (streams []sdp.Media, err error) {
 	return
 }
 
-func (self *Client) Options() (err error) {
-	req := Request{Method: "OPTIONS"}
-	if self.session != "" {
-		req.Header = append(req.Header, "Session: "+self.session)
-	}
-	if _, err = self.handshake(req); err != nil {
+func (self *Client) Options() error {
+	if _, err := self.handshake(Request{Method: "OPTIONS"}); err != nil {
 		return err
 	}
-	self.stage = stageOptionsDone
-	return
+	if self.stage < stageOptionsDone {
+		self.stage = stageOptionsDone
+	}
+	return nil
 }
 
 func (self *Client) HandleCodecDataChange() (_newcli *Client, err error) {
