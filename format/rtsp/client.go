@@ -82,11 +82,12 @@ type Client struct {
 	// reason as wmu. Nil on a zero Client.
 	bitrate     *bitrateWindow
 	brconn      *bufio.Reader
-	earlyRTP    [][]byte
+	earlyBlocks [][]byte
 	requestUri  string
 	cseq        uint
 	streams     []*Stream
 	streamsintf []av.CodecData
+	probed      []av.Packet
 	session     string
 	body        io.Reader
 }
@@ -189,17 +190,45 @@ func (self *Client) allCodecDataReady() bool {
 	return true
 }
 
-func (self *Client) probe() (err error) {
-	for {
-		if self.allCodecDataReady() {
-			break
+// Bound input even when RTP fragments never complete a frame. Keep the
+// output local until all selected tracks are ready, in demux order.
+func (self *Client) probe() error {
+	deadline := time.Now().Add(10 * time.Second)
+	if self.udp == nil {
+		self.conn.readLimit = deadline
+		defer func() {
+			self.conn.readLimit = time.Time{}
+			self.conn.SetReadDeadline(time.Time{})
+		}()
+	}
+	var packets []av.Packet
+	remaining := 16 << 20
+	for n := 0; !self.allCodecDataReady(); n++ {
+		if err := self.SendRtpKeepalive(); err != nil {
+			return err
 		}
-		if _, err = self.readPacket(); err != nil {
-			return
+		timeout := time.Until(deadline)
+		if n >= 4096 || timeout <= 0 {
+			return fmt.Errorf("rtsp: codec probe limit exceeded")
+		}
+		if self.RtspTimeout > 0 && self.RtspTimeout < timeout {
+			timeout = self.RtspTimeout
+		}
+		pkt, ok, size, err := self.readOne(timeout)
+		if err != nil {
+			return err
+		}
+		remaining -= size
+		if remaining < 0 {
+			return fmt.Errorf("rtsp: codec probe byte limit exceeded")
+		}
+		if ok {
+			packets = append(packets, pkt)
 		}
 	}
+	self.probed = packets
 	self.stage = stageCodecDataDone
-	return
+	return nil
 }
 
 func (self *Client) prepare(stage int) (err error) {
@@ -731,6 +760,12 @@ func (self *Client) Setup(idx []int) (err error) {
 		return
 	}
 
+	// AAC has no in-band fallback. Validate only selected tracks before SETUP.
+	for _, si := range idx {
+		if err := self.streams[si].aacConfigErr; err != nil {
+			return err
+		}
+	}
 	self.setupMap = make([]int, len(self.streams))
 	for i := range self.setupMap {
 		self.setupMap[i] = -1
@@ -863,6 +898,10 @@ func (self *Client) Describe() (streams []sdp.Media, err error) {
 		stream := &Stream{Sdp: media, client: self, ssrc: new(atomic.Uint64)}
 		if err = stream.makeCodecData(); err != nil && DebugRtsp {
 			fmt.Println("rtsp: makeCodecData error", err)
+		}
+		if media.Type == av.AAC && err != nil {
+			stream.aacConfigErr = err
+			stream.CodecData = nil
 		}
 		stream.unsupported = errors.Is(err, errUnsupportedCodec)
 		err = nil
@@ -1357,7 +1396,19 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 		if self.Sdp.Type == av.H265 {
 			err = self.handleH265Payload(payload)
 		} else {
+			seq := binary.BigEndian.Uint16(packet[2:4])
+			ssrc := binary.BigEndian.Uint32(packet[8:12])
+			// Only consecutive FU-A packets from one source can form a NAL.
+			if self.fuStarted && (seq != self.fuNextSeq || ssrc != self.fuSSRC ||
+				len(payload) < 2 || payload[0]&0x1f != 28) {
+				self.fuStarted = false
+				self.fuBuffer = nil
+			}
 			err = self.handleH264Payload(timestamp, payload)
+			if self.fuStarted {
+				self.fuNextSeq = seq + 1
+				self.fuSSRC = ssrc
+			}
 		}
 		if err != nil {
 			return
@@ -1367,12 +1418,7 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 		}
 
 	case av.AAC:
-		if len(payload) < 4 {
-			err = fmt.Errorf("rtp: aac packet too short")
-			return
-		}
-		payload = payload[4:] // TODO: remove this hack
-		self.out = append(self.out, frame{data: append([]byte(nil), payload...), ts: timestamp})
+		return self.handleAACPayload(timestamp, packet[payloadOffset:end])
 
 	default:
 		self.out = append(self.out, frame{data: append([]byte(nil), payload...), ts: timestamp})
@@ -1418,21 +1464,21 @@ func (self *Client) Play() (err error) {
 	return
 }
 
-// waitPlay keeps interleaved RTP in wire order until PLAY succeeds.
+// waitPlay keeps RTP and RTCP in wire order for normal routing after PLAY.
 // UDP readers already queue datagrams from SETUP onwards.
 func (self *Client) waitPlay(seq uint) error {
-	const maxEarlyRTP = 1024
+	const maxEarlyBlocks = 1024
 	var early [][]byte
 	// Provisional responses and early media must not renew the timeout.
 	if self.RtspTimeout > 0 {
-		self.conn.readDeadline = time.Now().Add(self.RtspTimeout)
+		self.conn.readLimit = time.Now().Add(self.RtspTimeout)
 		defer func() {
-			self.conn.readDeadline = time.Time{}
+			self.conn.readLimit = time.Time{}
 			self.conn.SetReadDeadline(time.Time{})
 		}()
 	}
 	for {
-		if d := self.conn.readDeadline; !d.IsZero() && !time.Now().Before(d) {
+		if d := self.conn.readLimit; !d.IsZero() && !time.Now().Before(d) {
 			return fmt.Errorf("rtsp: PLAY: %w", os.ErrDeadlineExceeded)
 		}
 		res, err := self.pollRaw()
@@ -1440,9 +1486,9 @@ func (self *Client) waitPlay(seq uint) error {
 			return fmt.Errorf("rtsp: PLAY: %w", err)
 		}
 		if len(res.Block) > 0 {
-			if self.udp == nil && res.Block[1]%2 == 0 {
-				if len(early)+len(self.earlyRTP) >= maxEarlyRTP {
-					return fmt.Errorf("rtsp: PLAY: too many early RTP packets")
+			if self.udp == nil {
+				if len(early)+len(self.earlyBlocks) >= maxEarlyBlocks {
+					return fmt.Errorf("rtsp: PLAY: too many early interleaved blocks")
 				}
 				early = append(early, res.Block)
 			}
@@ -1461,7 +1507,7 @@ func (self *Client) waitPlay(seq uint) error {
 		if err := self.handleResp(&res); err != nil {
 			return err
 		}
-		self.earlyRTP = append(self.earlyRTP, early...)
+		self.earlyBlocks = append(self.earlyBlocks, early...)
 		return nil
 	}
 }
@@ -1538,62 +1584,60 @@ func (self *Client) popPacket(i int) (pkt av.Packet, ok bool) {
 	return pkt, true
 }
 
-func (self *Client) readPacket() (pkt av.Packet, err error) {
-	if err = self.SendRtpKeepalive(); err != nil {
+func (self *Client) readPacket() (av.Packet, error) {
+	if err := self.SendRtpKeepalive(); err != nil {
+		return av.Packet{}, err
+	}
+	if len(self.probed) > 0 {
+		pkt := self.probed[0]
+		self.probed[0] = av.Packet{}
+		self.probed = self.probed[1:]
+		return pkt, nil
+	}
+	for {
+		pkt, ok, _, err := self.readOne(self.RtspTimeout)
+		if ok || err != nil {
+			return pkt, err
+		}
+	}
+}
+
+// readOne drains a pending frame or consumes one transport message.
+// Return the input size so probing also accounts for incomplete frames.
+func (self *Client) readOne(timeout time.Duration) (pkt av.Packet, ok bool, size int, err error) {
+	// A timestamp change and marker can complete two frames at once.
+	for i := range self.streams {
+		if pkt, ok = self.popPacket(i); ok {
+			return
+		}
+	}
+	if self.udp != nil {
+		var p udpPacket
+		if p, err = self.udp.next(timeout); err != nil {
+			return
+		}
+		size = len(p.data)
+		stream := self.streams[p.stream]
+		if !stream.validRTP(p.data) {
+			return
+		}
+		if herr := stream.handleRtpPacket(p.data); herr != nil && !self.SkipErrRtpBlock {
+			err = herr
+			return
+		}
+		pkt, ok = self.popPacket(p.stream)
 		return
 	}
-
-	for {
-		// One RTP packet can complete two frames: the previous picture
-		// (timestamp change) and its own (marker).
-		for i := range self.streams {
-			var ok bool
-			if pkt, ok = self.popPacket(i); ok {
-				return
-			}
-		}
-
-		if self.udp != nil {
-			var p udpPacket
-			if p, err = self.udp.next(self.RtspTimeout); err != nil {
-				return
-			}
-			stream := self.streams[p.stream]
-			if !stream.validRTP(p.data) {
-				continue
-			}
-			if herr := stream.handleRtpPacket(p.data); herr != nil && !self.SkipErrRtpBlock {
-				err = herr
-				return
-			}
-			var ok bool
-			if pkt, ok = self.popPacket(p.stream); ok {
-				return
-			}
-			continue
-		}
-
-		var res Response
-		if len(self.earlyRTP) > 0 {
-			res.Block = self.earlyRTP[0]
-			self.earlyRTP[0] = nil
-			self.earlyRTP = self.earlyRTP[1:]
-		}
-		for len(res.Block) == 0 {
-			if res, err = self.poll(); err != nil {
-				return
-			}
-		}
-
-		var ok bool
-		if pkt, ok, err = self.handleBlock(res.Block); err != nil {
-			return
-		}
-		if ok {
-			return
-		}
+	var res Response
+	if len(self.earlyBlocks) > 0 {
+		res.Block = self.earlyBlocks[0]
+		self.earlyBlocks[0] = nil
+		self.earlyBlocks = self.earlyBlocks[1:]
+	} else if res, err = self.poll(); err != nil || len(res.Block) == 0 {
+		return
 	}
-
+	size = len(res.Block)
+	pkt, ok, err = self.handleBlock(res.Block)
 	return
 }
 

@@ -16,6 +16,8 @@ type Stream struct {
 
 	// h264 and h265
 	fuStarted  bool
+	fuNextSeq  uint16 // H264 FU-A only
+	fuSSRC     uint32 // H264 FU-A only
 	fuBuffer   []byte
 	vps        []byte // h265 only
 	sps        []byte
@@ -31,7 +33,8 @@ type Stream struct {
 	ssrc *atomic.Uint64
 
 	// set when the codec cannot be depacketized; such a stream is not set up
-	unsupported bool
+	unsupported  bool
+	aacConfigErr error
 
 	// H.264/H.265 access unit being assembled: every slice NAL unit of one
 	// picture, which share an RTP timestamp. It is complete at the RTP

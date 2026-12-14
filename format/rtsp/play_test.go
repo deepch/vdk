@@ -56,6 +56,10 @@ func TestPlayResponse(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// Keep both RTP packets and the RTCP report for normal routing.
+			if !tc.udp && len(c.earlyBlocks) != 3 {
+				t.Fatalf("queued %d interleaved blocks, want 3", len(c.earlyBlocks))
+			}
 			for i := byte(1); i <= 3; i++ {
 				pkt, err := c.ReadPacket()
 				if err != nil || len(pkt.Data) != 1 || pkt.Data[0] != i {
@@ -114,6 +118,9 @@ func servePlayResponse(conn net.Conn, status int) {
 				send(99)
 			} else {
 				send(1)
+				if media == nil {
+					conn.Write([]byte{'$', 1, 0, 8, 0x80, 201, 0, 1, 0, 0, 0, 1})
+				}
 				send(2)
 			}
 			fmt.Fprintf(conn, "RTSP/1.0 %d Final\r\nCSeq: %s\r\n\r\n", status, seq)
