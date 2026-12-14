@@ -85,6 +85,7 @@ type Client struct {
 	cseq        uint
 	streams     []*Stream
 	streamsintf []av.CodecData
+	probed      []av.Packet
 	session     string
 	body        io.Reader
 }
@@ -187,17 +188,45 @@ func (self *Client) allCodecDataReady() bool {
 	return true
 }
 
-func (self *Client) probe() (err error) {
-	for {
-		if self.allCodecDataReady() {
-			break
+// Bound input even when RTP fragments never complete a frame. Keep the
+// output local until all selected tracks are ready, in demux order.
+func (self *Client) probe() error {
+	deadline := time.Now().Add(10 * time.Second)
+	if self.udp == nil {
+		self.conn.readLimit = deadline
+		defer func() {
+			self.conn.readLimit = time.Time{}
+			self.conn.SetReadDeadline(time.Time{})
+		}()
+	}
+	var packets []av.Packet
+	remaining := 16 << 20
+	for n := 0; !self.allCodecDataReady(); n++ {
+		if err := self.SendRtpKeepalive(); err != nil {
+			return err
 		}
-		if _, err = self.readPacket(); err != nil {
-			return
+		timeout := time.Until(deadline)
+		if n >= 4096 || timeout <= 0 {
+			return fmt.Errorf("rtsp: codec probe limit exceeded")
+		}
+		if self.RtspTimeout > 0 && self.RtspTimeout < timeout {
+			timeout = self.RtspTimeout
+		}
+		pkt, ok, size, err := self.readOne(timeout)
+		if err != nil {
+			return err
+		}
+		remaining -= size
+		if remaining < 0 {
+			return fmt.Errorf("rtsp: codec probe byte limit exceeded")
+		}
+		if ok {
+			packets = append(packets, pkt)
 		}
 	}
+	self.probed = packets
 	self.stage = stageCodecDataDone
-	return
+	return nil
 }
 
 func (self *Client) prepare(stage int) (err error) {
@@ -717,6 +746,12 @@ func (self *Client) Setup(idx []int) (err error) {
 		return
 	}
 
+	// AAC has no in-band fallback. Validate only selected tracks before SETUP.
+	for _, si := range idx {
+		if err := self.streams[si].aacConfigErr; err != nil {
+			return err
+		}
+	}
 	self.setupMap = make([]int, len(self.streams))
 	for i := range self.setupMap {
 		self.setupMap[i] = -1
@@ -849,6 +884,10 @@ func (self *Client) Describe() (streams []sdp.Media, err error) {
 		stream := &Stream{Sdp: media, client: self, ssrc: new(atomic.Uint64)}
 		if err = stream.makeCodecData(); err != nil && DebugRtsp {
 			fmt.Println("rtsp: makeCodecData error", err)
+		}
+		if media.Type == av.AAC && err != nil {
+			stream.aacConfigErr = err
+			stream.CodecData = nil
 		}
 		stream.unsupported = errors.Is(err, errUnsupportedCodec)
 		err = nil
@@ -1468,60 +1507,56 @@ func (self *Client) popPacket(i int) (pkt av.Packet, ok bool) {
 	return pkt, true
 }
 
-func (self *Client) readPacket() (pkt av.Packet, err error) {
-	if err = self.SendRtpKeepalive(); err != nil {
+func (self *Client) readPacket() (av.Packet, error) {
+	if err := self.SendRtpKeepalive(); err != nil {
+		return av.Packet{}, err
+	}
+	if len(self.probed) > 0 {
+		pkt := self.probed[0]
+		self.probed[0] = av.Packet{}
+		self.probed = self.probed[1:]
+		return pkt, nil
+	}
+	for {
+		pkt, ok, _, err := self.readOne(self.RtspTimeout)
+		if ok || err != nil {
+			return pkt, err
+		}
+	}
+}
+
+// readOne drains a pending frame or consumes one transport message.
+// Return the input size so probing also accounts for incomplete frames.
+func (self *Client) readOne(timeout time.Duration) (pkt av.Packet, ok bool, size int, err error) {
+	// A timestamp change and marker can complete two frames at once.
+	for i := range self.streams {
+		if pkt, ok = self.popPacket(i); ok {
+			return
+		}
+	}
+	if self.udp != nil {
+		var p udpPacket
+		if p, err = self.udp.next(timeout); err != nil {
+			return
+		}
+		size = len(p.data)
+		stream := self.streams[p.stream]
+		if !stream.validRTP(p.data) {
+			return
+		}
+		if herr := stream.handleRtpPacket(p.data); herr != nil && !self.SkipErrRtpBlock {
+			err = herr
+			return
+		}
+		pkt, ok = self.popPacket(p.stream)
 		return
 	}
-
-	for {
-		// One RTP packet can complete two frames: the previous picture
-		// (timestamp change) and its own (marker).
-		for i := range self.streams {
-			var ok bool
-			if pkt, ok = self.popPacket(i); ok {
-				return
-			}
-		}
-
-		if self.udp != nil {
-			var p udpPacket
-			if p, err = self.udp.next(self.RtspTimeout); err != nil {
-				return
-			}
-			stream := self.streams[p.stream]
-			if !stream.validRTP(p.data) {
-				continue
-			}
-			if herr := stream.handleRtpPacket(p.data); herr != nil && !self.SkipErrRtpBlock {
-				err = herr
-				return
-			}
-			var ok bool
-			if pkt, ok = self.popPacket(p.stream); ok {
-				return
-			}
-			continue
-		}
-
-		var res Response
-		for {
-			if res, err = self.poll(); err != nil {
-				return
-			}
-			if len(res.Block) > 0 {
-				break
-			}
-		}
-
-		var ok bool
-		if pkt, ok, err = self.handleBlock(res.Block); err != nil {
-			return
-		}
-		if ok {
-			return
-		}
+	var res Response
+	if res, err = self.poll(); err != nil || len(res.Block) == 0 {
+		return
 	}
-
+	size = len(res.Block)
+	pkt, ok, err = self.handleBlock(res.Block)
 	return
 }
 
