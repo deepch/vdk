@@ -44,6 +44,8 @@ type ReconnectOptions struct {
 type ReconnectReader struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
+	closed     chan struct{}
+	closeErr   error
 	uri        string
 	opts       ReconnectOptions
 	mu         sync.Mutex
@@ -81,33 +83,40 @@ func NewReconnect(parent context.Context, uri string, o ReconnectOptions) *Recon
 		o.TLSConfig = o.TLSConfig.Clone()
 	}
 	ctx, cancel := context.WithCancel(parent)
-	r := &ReconnectReader{ctx: ctx, cancel: cancel, uri: uri, opts: o, delay: o.InitialDelay}
-	context.AfterFunc(ctx, func() { r.cleanup() })
+	r := &ReconnectReader{ctx: ctx, cancel: cancel, closed: make(chan struct{}), uri: uri, opts: o, delay: o.InitialDelay}
+	context.AfterFunc(ctx, func() {
+		r.mu.Lock()
+		r.disconnect()
+		r.mu.Unlock()
+		close(r.closed)
+	})
 	return r
 }
 
 // Close cancels pending retries and waits for session cleanup.
+// It reports an interrupted partial OPTIONS write that prevented TEARDOWN.
 func (r *ReconnectReader) Close() error {
 	r.cancel()
-	return r.cleanup()
+	<-r.closed
+	return r.closeErr
 }
 
-func (r *ReconnectReader) cleanup() error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.disconnect()
-}
-
-func (r *ReconnectReader) disconnect() error {
-	if r.client == nil {
-		return nil
+// The reader or the cancellation callback can reach cleanup first.
+// Both hold mu. Keep the first shutdown result for all Close callers.
+func (r *ReconnectReader) disconnect() {
+	c := r.client
+	if c == nil {
+		return
 	}
-	err := r.client.Close()
+	err := c.Close()
 	r.client = nil
-	if errors.Is(err, net.ErrClosed) {
-		return nil
+	if r.ctx.Err() != nil {
+		if partial := c.conn.partialOptionsError(); partial != nil {
+			r.closeErr = partial
+		} else if !errors.Is(err, net.ErrClosed) {
+			r.closeErr = err
+		}
 	}
-	return err
 }
 
 // Streams returns the decoder configuration in packet index order.
@@ -215,7 +224,7 @@ func (r *ReconnectReader) open() error {
 		return err
 	}
 	r.client = c
-	c.reconnect = &r.opts
+	c.reconnect = true
 	c.RtspTimeout, c.RtpKeepAliveTimeout = o.Timeout, o.KeepAlive
 	c.TransportUDP, c.DisableAudio, c.Headers = o.TransportUDP, o.DisableAudio, o.Headers
 	if err = c.Options(); err != nil {

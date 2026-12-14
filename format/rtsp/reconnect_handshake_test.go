@@ -43,7 +43,8 @@ func TestReconnectForbiddenEOF(t *testing.T) {
 			r := NewReconnect(t.Context(), uri, ReconnectOptions{InitialDelay: time.Millisecond, MaxRetries: 1})
 			defer r.Close()
 			_, err := r.Streams()
-			if err == nil || !strings.Contains(err.Error(), "403") || count.Load() != 1 {
+			var status *StatusError
+			if !errors.As(err, &status) || status.StatusCode != 403 || status.Method != method || count.Load() != 1 {
 				t.Fatalf("err=%v sessions=%d", err, count.Load())
 			}
 		})
@@ -121,6 +122,28 @@ func TestReconnectRedirectInterrupt(t *testing.T) {
 				}
 			case <-time.After(time.Second):
 				t.Fatal("TLS handshake stalled")
+			}
+		})
+	}
+}
+
+func TestReconnectDescribeAuth(t *testing.T) {
+	const challenge = "WWW-Authenticate: Basic realm=\"test\"\r\n"
+	for _, tc := range []struct {
+		name, headers   string
+		final, requests int
+	}{
+		{"valid", challenge, 200, 2},
+		{"missing", "", 401, 1},
+		{"rejected", challenge, 401, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := handshakeClient(t, handshakeReply(401, "1", tc.headers, ""), handshakeReply(tc.final, "2", challenge, handshakeSDP))
+			c.reconnect = true
+			_, err := c.Describe()
+			var status *StatusError
+			if int(c.conn.cseq) != tc.requests || (tc.final == 200 && err != nil) || (tc.final == 401 && (!errors.As(err, &status) || status.StatusCode != 401 || status.Method != "DESCRIBE")) {
+				t.Fatalf("requests=%d err=%v", c.conn.cseq, err)
 			}
 		})
 	}
