@@ -1,13 +1,16 @@
 package rtsp
 
 import (
+	"context"
 	"net"
 	"time"
 )
 
 type connWithTimeout struct {
-	Timeout   time.Duration
-	readLimit time.Time
+	ctx        context.Context
+	stopCancel func() bool
+	Timeout    time.Duration
+	readLimit  time.Time
 	net.Conn
 }
 

@@ -217,6 +217,12 @@ func (t *udpTransport) close() {
 	t.wg.Wait()
 }
 
+type udpTimeout time.Duration
+
+func (d udpTimeout) Error() string {
+	return fmt.Sprintf("rtsp: no RTP over UDP for %v", time.Duration(d))
+}
+
 // next waits for an RTP packet. timeout 0 waits forever.
 func (t *udpTransport) next(timeout time.Duration) (udpPacket, error) {
 	var expired <-chan time.Time
@@ -231,7 +237,7 @@ func (t *udpTransport) next(timeout time.Duration) (udpPacket, error) {
 	case err := <-t.errc:
 		return udpPacket{}, err
 	case <-expired:
-		return udpPacket{}, fmt.Errorf("rtsp: no RTP over UDP for %v", timeout)
+		return udpPacket{}, udpTimeout(timeout)
 	case <-t.done:
 		return udpPacket{}, net.ErrClosed
 	}

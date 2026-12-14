@@ -3,6 +3,7 @@ package rtsp
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/md5"
 	"crypto/tls"
 	"encoding/base64"
@@ -119,6 +120,10 @@ func DialTimeout(uri string, timeout time.Duration) (self *Client, err error) {
 // e.g. InsecureSkipVerify for a camera with a self-signed certificate.
 // A nil config verifies the certificate against the URL host.
 func DialTLSTimeout(uri string, timeout time.Duration, config *tls.Config) (self *Client, err error) {
+	return dialContext(context.Background(), uri, timeout, config)
+}
+
+func dialContext(ctx context.Context, uri string, timeout time.Duration, config *tls.Config) (self *Client, err error) {
 	var URL *url.URL
 	if URL, err = url.Parse(uri); err != nil {
 		return
@@ -133,11 +138,12 @@ func DialTLSTimeout(uri string, timeout time.Duration, config *tls.Config) (self
 		}
 	}
 
-	dailer := net.Dialer{Timeout: timeout}
+	dialer := net.Dialer{Timeout: timeout}
 	var conn net.Conn
-	if conn, err = dailer.Dial("tcp", URL.Host); err != nil {
+	if conn, err = dialer.DialContext(ctx, "tcp", URL.Host); err != nil {
 		return
 	}
+	socket := conn
 	if secure {
 		if config == nil {
 			config = &tls.Config{}
@@ -151,7 +157,7 @@ func DialTLSTimeout(uri string, timeout time.Duration, config *tls.Config) (self
 		if timeout > 0 {
 			tc.SetDeadline(time.Now().Add(timeout))
 		}
-		if err = tc.Handshake(); err != nil {
+		if err = tc.HandshakeContext(ctx); err != nil {
 			conn.Close()
 			return nil, fmt.Errorf("rtsps: %w", err)
 		}
@@ -162,7 +168,12 @@ func DialTLSTimeout(uri string, timeout time.Duration, config *tls.Config) (self
 	u2 := *URL
 	u2.User = nil
 
-	connt := &connWithTimeout{Conn: conn}
+	// Only reconnect sessions supply a cancellable context. Interrupt the
+	// socket without racing Client.Close against SETUP's UDP allocation.
+	connt := &connWithTimeout{Conn: conn, ctx: ctx}
+	if ctx.Done() != nil {
+		connt.stopCancel = context.AfterFunc(ctx, func() { socket.Close() })
+	}
 
 	self = &Client{
 		conn:            connt,
@@ -465,7 +476,7 @@ func (self *Client) handle302(res *Response) (err error) {
 		return err
 	}
 
-	newConnect, err := Dial(newLocation)
+	newConnect, err := dialContext(self.conn.ctx, newLocation, 0, nil)
 	if err != nil {
 		return err
 	}
@@ -1662,6 +1673,9 @@ func (self *Client) Teardown() (err error) {
 }
 
 func (self *Client) Close() (err error) {
+	if self.conn.stopCancel != nil {
+		self.conn.stopCancel()
+	}
 	err = self.conn.Conn.Close()
 	if self.udp != nil {
 		self.udp.close()
