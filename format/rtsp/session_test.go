@@ -103,3 +103,37 @@ func TestSessionInvalidTimeout(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionSetupAcceptance(t *testing.T) {
+	const accepted = "RTSP/1.0 200 OK\r\nCSeq: 1\r\nSession: live;timeout=12\r\n\r\n"
+	for _, tc := range []struct {
+		name, responses string
+		wantErr         bool
+		id              string
+		timeout         time.Duration
+	}{
+		{"stale and provisional", "RTSP/1.0 200 OK\r\nCSeq: 99\r\nSession: stale;timeout=2\r\n\r\nRTSP/1.0 100 Continue\r\nCSeq: 1\r\n\r\n" + accepted, false, "live", 12 * time.Second},
+		{"missing CSeq", "RTSP/1.0 200 OK\r\nSession: live;timeout=12\r\n\r\n", false, "live", 12 * time.Second},
+		{"invalid CSeq", "RTSP/1.0 200 OK\r\nCSeq: x\r\nSession: stale;timeout=2\r\n\r\n", true, "", 0},
+		{"duplicate CSeq", "RTSP/1.0 200 OK\r\nCSeq: 1\r\nCSeq: 99\r\nSession: stale;timeout=2\r\n\r\n", true, "", 0},
+		{"bad transport", "RTSP/1.0 200 OK\r\nCSeq: 1\r\nSession: stale;timeout=2\r\nTransport: RTP/AVP/TCP;interleaved=2-2\r\n\r\n", true, "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, in, _ := channelClient()
+			in.WriteString(tc.responses)
+			err := c.Setup([]int{0})
+			if (err != nil) != tc.wantErr || c.session != tc.id || c.sessionTimeout != tc.timeout {
+				t.Fatalf("SETUP returned %v, session %q, timeout %v", err, c.session, c.sessionTimeout)
+			}
+		})
+	}
+}
+
+func TestSessionRejectedSecondTransport(t *testing.T) {
+	c, in, _ := channelClient()
+	in.WriteString("RTSP/1.0 200 OK\r\nCSeq: 1\r\nSession: live;timeout=12\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\n\r\n" +
+		"RTSP/1.0 200 OK\r\nCSeq: 2\r\nSession: live;timeout=2\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\n\r\n")
+	if err := c.Setup([]int{0, 1}); err == nil || c.session != "live" || c.sessionTimeout != 12*time.Second {
+		t.Fatalf("SETUP returned %v, session %q, timeout %v", err, c.session, c.sessionTimeout)
+	}
+}
