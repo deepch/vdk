@@ -2803,6 +2803,9 @@ func (self CompositionOffset) Children() (r []Atom) {
 type CompositionOffsetEntry struct {
 	Count  uint32
 	Offset uint32
+	// OffsetS is the signed composition offset.
+	// UnmarshalPrefix sets it for ctts version 1. Unmarshal leaves it 0.
+	OffsetS int32
 }
 
 func GetCompositionOffsetEntry(b []byte) (self CompositionOffsetEntry) {
