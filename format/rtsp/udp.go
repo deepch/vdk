@@ -270,25 +270,6 @@ func (self *Stream) validRTP(p []byte) bool {
 	return len(p) >= 12 && p[0]&0xc0 == 0x80 && int(p[1]&0x7f) == self.Sdp.PayloadType
 }
 
-// drainRTSP reads the RTSP answers (keep-alives) while the media
-// comes over UDP, and reports when the connection breaks. Read timeouts
-// are normal here: the connection is idle between keep-alives.
-func (self *Client) drainRTSP() {
-	for {
-		_, err := self.pollRaw()
-		if err == nil {
-			continue
-		}
-		var ne net.Error
-		if errors.As(err, &ne) && ne.Timeout() {
-			continue
-		}
-		self.conn.stopKeepalive(false)
-		self.udp.fail(fmt.Errorf("rtsp: connection: %w", err))
-		return
-	}
-}
-
 // udpKeepAlive is the keep-alive period over UDP when none is set: the
 // RTSP connection carries no media, so the session would time out.
 const udpKeepAlive = 25 * time.Second

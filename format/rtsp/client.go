@@ -189,7 +189,7 @@ func (self *Client) allCodecDataReady() bool {
 // output local until all selected tracks are ready, in demux order.
 func (self *Client) probe() error {
 	deadline := time.Now().Add(10 * time.Second)
-	if self.udp == nil {
+	if self.udp == nil && self.conn.playback.Load() == nil {
 		self.conn.readLimit = deadline
 		defer func() {
 			self.conn.readLimit = time.Time{}
@@ -275,15 +275,22 @@ func (self *Client) WriteRequest(req Request) error {
 }
 
 func (self *Client) writeRequest(req Request) (uint, error) {
-	return self.writeTimed(req, self.RtspTimeout)
-}
-
-func (self *Client) writeTimed(req Request, timeout time.Duration) (seq uint, err error) {
 	c := self.conn
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
+	return self.writeRequestLocked(req, self.RtspTimeout, true)
+}
+
+func (self *Client) writeRequestLocked(req Request, timeout time.Duration, foreground bool) (seq uint, err error) {
+	c := self.conn
 	c.cseq++
 	seq = c.cseq
+	p := c.playback.Load()
+	if foreground && p != nil {
+		if err = p.register(seq); err != nil {
+			return
+		}
+	}
 
 	buf := &bytes.Buffer{}
 
@@ -313,8 +320,8 @@ func (self *Client) writeTimed(req Request, timeout time.Duration) (seq uint, er
 		fmt.Print("> ", string(bufout))
 	}
 
-	if _, err = c.write(bufout, timeout); err != nil {
-		return
+	if _, err = c.write(bufout, timeout); err != nil && foreground && p != nil {
+		p.forget(seq)
 	}
 
 	return
@@ -653,6 +660,13 @@ func (self *Client) poll() (res Response, err error) {
 
 // pollRaw reads one message without applying response side effects.
 func (self *Client) pollRaw() (res Response, err error) {
+	if p := self.conn.playback.Load(); p != nil {
+		return p.response(0, self.RtspTimeout)
+	}
+	return self.readWire()
+}
+
+func (self *Client) readWire() (res Response, err error) {
 	var block []byte
 	var rtsp []byte
 	var headers []byte
@@ -684,9 +698,6 @@ func (self *Client) pollRaw() (res Response, err error) {
 }
 
 func (self *Client) ReadResponse() (res Response, err error) {
-	if self.udp != nil && self.stage >= stageWaitCodecData {
-		return res, fmt.Errorf("rtsp: UDP control reader already active")
-	}
 	for {
 		if res, err = self.poll(); err != nil {
 			return
@@ -1551,10 +1562,6 @@ func (self *Client) Play() (err error) {
 	if err := self.startKeepalive(); err != nil {
 		return err
 	}
-	if self.udp != nil {
-		// The control connection now belongs to the keep-alive reader.
-		go self.drainRTSP()
-	}
 	if self.allCodecDataReady() {
 		self.stage = stageCodecDataDone
 	} else {
@@ -1566,6 +1573,16 @@ func (self *Client) Play() (err error) {
 // waitPlay keeps RTP and RTCP in wire order for normal routing after PLAY.
 // UDP readers already queue datagrams from SETUP onwards.
 func (self *Client) waitPlay(seq uint) error {
+	if p := self.conn.playback.Load(); p != nil {
+		res, err := p.response(seq, self.RtspTimeout)
+		if err != nil {
+			return err
+		}
+		if res.StatusCode >= 300 {
+			return fmt.Errorf("rtsp: PLAY: status %d", res.StatusCode)
+		}
+		return self.handleResp(&res)
+	}
 	const maxEarlyBlocks = 1024
 	var early [][]byte
 	// Provisional responses and early media must not renew the timeout.
@@ -1612,6 +1629,17 @@ func (self *Client) waitPlay(seq uint) error {
 }
 
 func (self *Client) Teardown() (err error) {
+	// A timer tick may be waiting for wmu behind RTCP. Bound the current
+	// write before joining the timer and use the same deadline for TEARDOWN.
+	limit := time.Second
+	if self.RtspTimeout > 0 && self.RtspTimeout < limit {
+		limit = self.RtspTimeout
+	}
+	deadline := time.Now().Add(limit)
+	self.conn.shutdown.Store(&deadline)
+	if err := self.conn.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
 	self.conn.stopKeepalive(false)
 	req := Request{
 		Method: "TEARDOWN",
@@ -1728,12 +1756,12 @@ func (self *Client) readOne(timeout time.Duration) (pkt av.Packet, ok bool, size
 		res.Block = self.earlyBlocks[0]
 		self.earlyBlocks[0] = nil
 		self.earlyBlocks = self.earlyBlocks[1:]
-	} else {
-		// During playback OPTIONS replies share the media stream. Consume
-		// them without applying handshake side effects (e.g. redirects).
-		if res, err = self.pollRaw(); err != nil || len(res.Block) == 0 {
+	} else if p := self.conn.playback.Load(); p != nil {
+		if res.Block, err = p.block(timeout); err != nil {
 			return
 		}
+	} else if res, err = self.pollRaw(); err != nil || len(res.Block) == 0 {
+		return
 	}
 	size = len(res.Block)
 	pkt, ok, err = self.handleBlock(res.Block)

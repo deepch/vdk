@@ -219,7 +219,16 @@ func TestKeepaliveSlowConsumer(t *testing.T) {
 			}
 			sent <- nil
 		}()
-		// The first interleaved block is still pending while OPTIONS is written.
+		// Once the queue fills, the peer must block until the consumer resumes.
+		synctest.Wait()
+		if n := len(c.conn.playback.Load().blocks); n != maxPlaybackBlocks {
+			t.Fatalf("queued %d blocks", n)
+		}
+		select {
+		case err := <-sent:
+			t.Fatalf("peer did not experience backpressure: %v", err)
+		default:
+		}
 		expectMethod(t, r, "OPTIONS", 2)
 		expectMethod(t, r, "OPTIONS", 3)
 		for i := range 256 {
@@ -253,4 +262,157 @@ func TestKeepaliveDefaults(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestKeepaliveRoutesResponses(t *testing.T) {
+	for _, udp := range []bool{false, true} {
+		t.Run(fmt.Sprint("udp=", udp), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, b, r := keepalivePipe(t, udp, 100*time.Millisecond)
+				playPipe(t, c, b, r)
+				for seq := 2; seq <= 4; seq++ {
+					expectMethod(t, r, "OPTIONS", seq)
+					if _, err := fmt.Fprintf(b, "RTSP/1.0 302 Found\r\nCSeq: %d\r\nLocation: rtsp://invalid/\r\n\r\n", seq); err != nil {
+						t.Fatal(err)
+					}
+				}
+				done := make(chan error, 1)
+				go func() {
+					done <- c.WriteRequest(Request{Method: "GET_PARAMETER", Uri: c.requestUri, Header: []string{"Session: camera"}})
+				}()
+				expectMethod(t, r, "GET_PARAMETER", 5)
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				if !udp {
+					if _, err := b.Write(block(1, 8, true, 1, 0, []byte{7})); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := fmt.Fprint(b, "RTSP/1.0 302 Found\r\nCSeq: 4\r\nLocation: rtsp://invalid/\r\n\r\nRTSP/1.0 100 Continue\r\nCSeq: 5\r\n\r\nRTSP/1.0 200 OK\r\nCSeq: 5\r\n\r\n"); err != nil {
+					t.Fatal(err)
+				}
+				res, err := c.ReadResponse()
+				if err != nil || res.StatusCode != 200 || res.Headers.Get("CSeq") != "5" {
+					t.Fatalf("response %+v, %v", res, err)
+				}
+				if !udp {
+					pkt, err := c.ReadPacket()
+					if err != nil || len(pkt.Data) != 1 || pkt.Data[0] != 7 {
+						t.Fatalf("media %v, %v", pkt, err)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestKeepaliveFullQueueClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, b, r := keepalivePipe(t, false, 100*time.Millisecond)
+		playPipe(t, c, b, r)
+		for i := range maxPlaybackBlocks + 1 {
+			if _, err := b.Write(block(1, 8, true, uint16(i+1), uint32(i*160), []byte{1})); err != nil {
+				t.Fatal(err)
+			}
+		}
+		synctest.Wait()
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-c.conn.playback.Load().done:
+		default:
+			t.Fatal("reader still running")
+		}
+	})
+}
+
+func TestKeepaliveBlockedRTCP(t *testing.T) {
+	c, b, r := keepalivePipe(t, false, 100*time.Millisecond)
+	playPipe(t, c, b, r)
+	done := make(chan error, 1)
+	go func() { done <- c.WriteRTCP(0, []byte{0x80, 201, 0, 0}) }()
+	// Consume just the first byte to ensure the RTCP writer owns the lock.
+	var first [1]byte
+	if _, err := io.ReadFull(b, first[:]); err != nil || first[0] != '$' {
+		t.Fatalf("expected RTCP: %x %v", first, err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	start := time.Now()
+	stopped := make(chan error, 1)
+	go func() { stopped <- c.Teardown() }()
+	select {
+	case err := <-stopped:
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("TEARDOWN: %v", err)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("TEARDOWN stuck behind RTCP")
+	}
+	if err := <-done; !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("RTCP: %v after %v", err, time.Since(start))
+	}
+}
+
+func TestKeepalivePendingLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, b, r := keepalivePipe(t, false, time.Second)
+		playPipe(t, c, b, r)
+		req := Request{Method: "GET_PARAMETER", Uri: c.requestUri, Header: []string{"Session: camera"}}
+		for i := range maxPendingRequests {
+			done := make(chan error, 1)
+			go func() { done <- c.WriteRequest(req) }()
+			expectMethod(t, r, req.Method, i+2)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := c.WriteRequest(req); err == nil {
+			t.Fatal("unbounded pending requests")
+		}
+		for _, seq := range []int{3, 2} {
+			if _, err := fmt.Fprintf(b, "RTSP/1.0 200 OK\r\nCSeq: %d\r\n\r\n", seq); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, seq := range []int{2, 3} {
+			res, err := c.ReadResponse()
+			if err != nil || res.Headers.Get("CSeq") != fmt.Sprint(seq) {
+				t.Fatalf("CSeq %d: %+v %v", seq, res, err)
+			}
+		}
+	})
+}
+
+func TestKeepaliveRepeatedPlay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, b, r := keepalivePipe(t, false, 100*time.Millisecond)
+		playPipe(t, c, b, r)
+		done := make(chan error, 1)
+		go func() {
+			done <- c.WriteRequest(Request{Method: "GET_PARAMETER", Uri: c.requestUri, Header: []string{"Session: camera"}})
+		}()
+		expectMethod(t, r, "GET_PARAMETER", 2)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		go func() { done <- c.Play() }()
+		expectMethod(t, r, "PLAY", 3)
+		expectMethod(t, r, "OPTIONS", 4)
+		if _, err := fmt.Fprint(b, "RTSP/1.0 302 Found\r\nCSeq: 4\r\n\r\nRTSP/1.0 200 OK\r\nCSeq: 3\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fmt.Fprint(b, "RTSP/1.0 200 OK\r\nCSeq: 2\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		res, err := c.ReadResponse()
+		if err != nil || res.Headers.Get("CSeq") != "2" {
+			t.Fatalf("GET_PARAMETER: %+v %v", res, err)
+		}
+		expectMethod(t, r, "OPTIONS", 5)
+	})
 }

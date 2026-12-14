@@ -55,7 +55,9 @@ func (c *Client) SendRtpKeepalive() error {
 	if !due {
 		return nil
 	}
-	_, err := c.writeTimed(c.keepaliveRequest(), keepaliveTimeout(c.RtspTimeout))
+	c.conn.wmu.Lock()
+	defer c.conn.wmu.Unlock()
+	_, err := c.writeRequestLocked(c.keepaliveRequest(), keepaliveTimeout(c.RtspTimeout), false)
 	return err
 }
 
@@ -66,8 +68,8 @@ func keepaliveTimeout(timeout time.Duration) time.Duration {
 	return timeout
 }
 
-// The timer only writes. TCP continues to read on demand (including
-// probe), UDP has drainRTSP. Neither needs a new media queue.
+// Hand off the control reader only after the final PLAY response.
+// TCP without periodic OPTIONS retains its synchronous read path.
 func (c *Client) startKeepalive() error {
 	k := &c.conn.keepalive
 	k.mu.Lock()
@@ -78,6 +80,19 @@ func (c *Client) startKeepalive() error {
 	period := c.keepAliveInterval()
 	if period <= 0 || k.done != nil {
 		return nil
+	}
+	p := c.conn.playback.Load()
+	if p == nil {
+		p = &playback{
+			blocks: make(chan []byte, maxPlaybackBlocks),
+			cancel: make(chan struct{}),
+			done:   make(chan struct{}),
+		}
+		reader := *c
+		reader.RtspTimeout = 0
+		c.conn.SetReadDeadline(time.Time{})
+		c.conn.playback.Store(p)
+		go p.run(&reader)
 	}
 	stop, done := make(chan struct{}), make(chan struct{})
 	k.stop, k.done = stop, done
@@ -96,10 +111,22 @@ func (c *Client) startKeepalive() error {
 		defer timer.Stop()
 		for {
 			select {
+			case <-p.done:
+				return
 			case <-stop:
 				return
 			case <-timer.C:
-				if _, err := writer.writeTimed(req, timeout); err != nil {
+				writer.conn.wmu.Lock()
+				// Stop may have interrupted a preceding RTCP write.
+				select {
+				case <-stop:
+					writer.conn.wmu.Unlock()
+					return
+				default:
+				}
+				_, err := writer.writeRequestLocked(req, timeout, false)
+				writer.conn.wmu.Unlock()
+				if err != nil {
 					// A partial request cannot be retried on this byte stream.
 					writer.conn.Conn.Close()
 					return
@@ -116,8 +143,12 @@ func (c *Client) startKeepalive() error {
 func (c *connWithTimeout) stopKeepalive(closeConn bool) error {
 	k := &c.keepalive
 	k.mu.Lock()
-	if closeConn {
+	p := c.playback.Load()
+	if closeConn && !k.closed {
 		k.closed = true
+		if p != nil {
+			close(p.cancel)
+		}
 	}
 	if k.stop != nil {
 		close(k.stop)
@@ -128,6 +159,9 @@ func (c *connWithTimeout) stopKeepalive(closeConn bool) error {
 	var err error
 	if closeConn {
 		err = c.Conn.Close()
+		if p != nil {
+			<-p.done
+		}
 	}
 	if done != nil {
 		<-done

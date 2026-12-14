@@ -3,6 +3,7 @@ package rtsp
 import (
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -11,6 +12,8 @@ type connWithTimeout struct {
 	wmu       sync.Mutex
 	cseq      uint
 	keepalive keepaliveState
+	playback  atomic.Pointer[playback]
+	shutdown  atomic.Pointer[time.Time]
 	readLimit time.Time
 	net.Conn
 }
@@ -32,6 +35,11 @@ func (self *connWithTimeout) write(p []byte, timeout time.Duration) (n int, err 
 			return 0, err
 		}
 		defer self.Conn.SetWriteDeadline(time.Time{})
+	}
+	if deadline := self.shutdown.Load(); deadline != nil {
+		if err := self.Conn.SetWriteDeadline(*deadline); err != nil {
+			return 0, err
+		}
 	}
 	return self.Conn.Write(p)
 }
