@@ -56,7 +56,7 @@ type Client struct {
 
 	RtspTimeout         time.Duration
 	RtpTimeout          time.Duration
-	RtpKeepAliveTimeout time.Duration
+	RtpKeepAliveTimeout time.Duration // Positive values override the server Session timeout.
 	rtpKeepaliveTimer   time.Time
 
 	// TransportUDP asks for RTP over UDP from the start. Without it the
@@ -90,8 +90,11 @@ type Client struct {
 	streams     []*Stream
 	streamsintf []av.CodecData
 	probed      []av.Packet
-	session     string
 	body        io.Reader
+
+	session        string
+	sessionTimeout time.Duration
+	sessionFrozen  bool
 }
 
 type Request struct {
@@ -280,10 +283,7 @@ func (self *Client) Streams() (streams []av.CodecData, err error) {
 }
 
 func (self *Client) SendRtpKeepalive() (err error) {
-	period := self.RtpKeepAliveTimeout
-	if period <= 0 && self.udp != nil {
-		period = udpKeepAlive
-	}
+	period := self.keepAliveInterval()
 	if period > 0 {
 		if self.rtpKeepaliveTimer.IsZero() {
 			self.rtpKeepaliveTimer = time.Now()
@@ -434,10 +434,8 @@ func (self *Client) parseHeaders(b []byte) (statusCode int, headers textproto.MI
 }
 
 func (self *Client) handleResp(res *Response) (err error) {
-	if sess := res.Headers.Get("Session"); sess != "" && self.session == "" {
-		if fields := strings.Split(sess, ";"); len(fields) > 0 {
-			self.session = fields[0]
-		}
+	if !self.sessionFrozen && res.StatusCode >= 200 && res.StatusCode < 300 {
+		self.updateSession(res.Headers.Get("Session"))
 	}
 	if res.StatusCode == 302 {
 		if err = self.handle302(res); err != nil {
@@ -1589,6 +1587,8 @@ func (self *Client) Play() (err error) {
 		}
 		return err
 	}
+	// Freeze negotiated values before the UDP reader can process replies concurrently.
+	self.sessionFrozen = true
 	if self.udp != nil {
 		// The control connection now belongs to the keep-alive reader.
 		go self.drainRTSP()
