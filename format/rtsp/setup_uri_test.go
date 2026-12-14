@@ -34,7 +34,7 @@ func TestSetupControlURI(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			const uri = "rtsp://cam/live"
 			body := "v=0\r\nm=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=control:" + tc.control + "\r\n"
-			responses := fmt.Sprintf("RTSP/1.0 200 OK\r\n%sContent-Length: %d\r\n\r\n%sRTSP/1.0 200 OK\r\nCSeq: 2\r\n\r\n", tc.headers, len(body), body)
+			responses := fmt.Sprintf("RTSP/1.0 200 OK\r\nCSeq: 1\r\n%sContent-Length: %d\r\n\r\n%sRTSP/1.0 200 OK\r\nCSeq: 2\r\n\r\n", tc.headers, len(body), body)
 			rec := new(setupRecorder)
 			c := Client{requestUri: uri, conn: &connWithTimeout{Conn: rec}, brconn: bufio.NewReader(strings.NewReader(responses))}
 			if _, err := c.Describe(); err != nil {
@@ -61,7 +61,7 @@ func (r *setupRecorder) RemoteAddr() net.Addr {
 
 func TestSetupControlURIRetry461(t *testing.T) {
 	const body = "v=0\r\nm=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=control:a\r\n"
-	responses := fmt.Sprintf("RTSP/1.0 200 OK\r\nContent-Base: rtsp://media/base/\r\nContent-Length: %d\r\n\r\n%s", len(body), body) +
+	responses := fmt.Sprintf("RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Base: rtsp://media/base/\r\nContent-Length: %d\r\n\r\n%s", len(body), body) +
 		"RTSP/1.0 461 Unsupported Transport\r\nCSeq: 2\r\n\r\n" +
 		"RTSP/1.0 200 OK\r\nCSeq: 3\r\n\r\n"
 	rec := new(setupRecorder)

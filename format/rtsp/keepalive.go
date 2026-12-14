@@ -14,19 +14,14 @@ type keepaliveState struct {
 	closed  bool
 	writing bool
 	last    time.Time
-}
-
-func (c *Client) keepAliveInterval() time.Duration {
-	if c.RtpKeepAliveTimeout <= 0 && c.udp != nil {
-		return udpKeepAlive
-	}
-	return c.RtpKeepAliveTimeout
+	period  time.Duration
+	reset   chan time.Duration
 }
 
 func (c *Client) keepaliveRequest() Request {
 	req := Request{Method: "OPTIONS", Uri: c.requestUri}
-	if c.session != "" {
-		req.Header = []string{"Session: " + c.session}
+	if id := c.sessionID(); id != "" {
+		req.Header = []string{"Session: " + id}
 	}
 	return req
 }
@@ -34,13 +29,20 @@ func (c *Client) keepaliveRequest() Request {
 // SendRtpKeepalive retains the manual interval check for clients using
 // low-level requests. After PLAY the connection timer owns the schedule.
 func (c *Client) SendRtpKeepalive() error {
-	period := c.keepAliveInterval()
-	if period <= 0 {
-		return nil
+	if c.conn == nil {
+		if c.keepAliveInterval() <= 0 {
+			return nil
+		}
+		return net.ErrClosed
 	}
 	k := &c.conn.keepalive
 	k.mu.Lock()
-	if k.closed {
+	period := c.keepAliveInterval()
+	if period <= 0 {
+		k.mu.Unlock()
+		return nil
+	}
+	if k.closed || c.conn.stopping.Load() {
 		k.mu.Unlock()
 		return net.ErrClosed
 	}
@@ -69,13 +71,39 @@ func keepaliveTimeout(timeout time.Duration) time.Duration {
 	return timeout
 }
 
+// Only a matching successful PLAY may refine an active session. Keep
+// unsolicited responses frozen and leave the timer owner in charge of Reset.
+func (c *Client) acceptPlay(res *Response) error {
+	if !c.applySession(res.Headers.Get("Session"), true) {
+		return nil
+	}
+	k := &c.conn.keepalive
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.stop == nil {
+		return nil
+	}
+	period := c.keepAliveInterval()
+	if period == k.period {
+		return nil
+	}
+	k.period = period
+	// Replace a pending update without waiting for a blocked OPTIONS write.
+	select {
+	case <-k.reset:
+	default:
+	}
+	k.reset <- period
+	return nil
+}
+
 // Hand off the control reader only after the final PLAY response.
 // TCP without periodic OPTIONS retains its synchronous read path.
 func (c *Client) startKeepalive() error {
 	k := &c.conn.keepalive
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.closed {
+	if k.closed || c.conn.stopping.Load() {
 		return net.ErrClosed
 	}
 	period := c.keepAliveInterval()
@@ -93,11 +121,26 @@ func (c *Client) startKeepalive() error {
 		reader := *c
 		reader.RtspTimeout = 0
 		c.conn.SetReadDeadline(time.Time{})
-		c.conn.playback.Store(p)
-		go p.run(&reader)
+		// Register under the same lock as Close's stopping transition.
+		// No network calls or waits belong in this critical section.
+		conn := c.conn
+		conn.sessionMu.Lock()
+		if conn.stopping.Load() {
+			conn.sessionMu.Unlock()
+			return net.ErrClosed
+		}
+		conn.readers.Add(1)
+		conn.playback.Store(p)
+		conn.sessionMu.Unlock()
+		go func() {
+			defer conn.readers.Done()
+			p.run(&reader)
+		}()
 	}
 	stop, done := make(chan struct{}), make(chan struct{})
 	k.stop, k.done = stop, done
+	reset := make(chan time.Duration, 1)
+	k.reset, k.period = reset, period
 	req := c.keepaliveRequest()
 	timeout := keepaliveTimeout(c.RtspTimeout)
 	// Snapshot the request configuration before returning from PLAY.
@@ -105,6 +148,7 @@ func (c *Client) startKeepalive() error {
 		conn:        c.conn,
 		Headers:     append([]string(nil), c.Headers...),
 		DebugRtsp:   c.DebugRtsp,
+		redirected:  c.redirected,
 		authHeaders: c.authHeaders,
 	}
 	go func() {
@@ -117,6 +161,8 @@ func (c *Client) startKeepalive() error {
 				return
 			case <-stop:
 				return
+			case period = <-reset:
+				timer.Reset(period)
 			case <-timer.C:
 				writer.conn.wmu.Lock()
 				// Stop may have interrupted a preceding RTCP write.
@@ -124,6 +170,10 @@ func (c *Client) startKeepalive() error {
 				case <-stop:
 					writer.conn.wmu.Unlock()
 					return
+				case period = <-reset:
+					writer.conn.wmu.Unlock()
+					timer.Reset(period)
+					continue
 				default:
 				}
 				_, err := writer.writeRequestLocked(req, timeout, timerRequest)

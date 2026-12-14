@@ -20,7 +20,7 @@ func keepalivePipe(t *testing.T, udp bool, interval time.Duration) (*Client, net
 	c := testClient()
 	c.conn = &connWithTimeout{Conn: a}
 	c.brconn = bufio.NewReader(c.conn)
-	c.session = "camera"
+	c.conn.session = "camera"
 	c.requestUri = "rtsp://camera/live"
 	c.setupIdx = []int{1}
 	c.channels = []channelPair{{0, 1}, {2, 3}}
@@ -167,10 +167,18 @@ func TestKeepaliveBlockedWrite(t *testing.T) {
 				time.Sleep(110 * time.Millisecond)
 				synctest.Wait()
 				if closeEarly {
+					// #180 sends TEARDOWN from Close. Start draining only after
+					// the timer exits, so the stalled OPTIONS cannot complete.
+					stopped := c.conn.keepalive.done
+					wire := make(chan string, 1)
+					go func() { <-stopped; data, _ := io.ReadAll(b); wire <- string(data) }()
 					done := make(chan error, 1)
 					go func() { done <- c.WriteRTCP(0, []byte{0x80, 201, 0, 0}) }()
 					start := time.Now()
 					c.Close()
+					if got := <-wire; !strings.HasPrefix(got, "TEARDOWN ") {
+						t.Fatalf("expected TEARDOWN, got %q", got)
+					}
 					if time.Since(start) > 0 || <-done == nil {
 						t.Fatal("Close did not interrupt writers")
 					}

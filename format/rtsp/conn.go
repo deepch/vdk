@@ -9,13 +9,26 @@ import (
 
 type connWithTimeout struct {
 	Timeout   time.Duration // reader only
-	wmu       sync.Mutex
-	cseq      uint
 	keepalive keepaliveState
 	playback  atomic.Pointer[playback]
-	shutdown  atomic.Pointer[time.Time]
 	readLimit time.Time
 	net.Conn
+
+	// Session negotiation and reader registration share the shutdown boundary.
+	// Client copies point at the same connection. Never hold sessionMu for I/O.
+	sessionMu      sync.Mutex
+	session        string
+	sessionTimeout time.Duration
+	sessionFrozen  bool
+
+	authMu                  sync.Mutex
+	wmu                     sync.Mutex // serializes RTSP requests and interleaved RTCP
+	cseq                    uint
+	stopping                atomic.Bool
+	teardownOnce, closeOnce sync.Once
+	teardownErr, closeErr   error
+	shutdownDeadline        time.Time
+	readers                 sync.WaitGroup
 }
 
 func (self *connWithTimeout) Read(p []byte) (n int, err error) {
@@ -29,17 +42,14 @@ func (self *connWithTimeout) Read(p []byte) (n int, err error) {
 	return self.Conn.Read(p)
 }
 
-func (self *connWithTimeout) write(p []byte, timeout time.Duration) (n int, err error) {
+// write runs under wmu. Recheck after setting the normal deadline so a
+// concurrent shutdown cannot leave an unbounded write in progress.
+func (c *connWithTimeout) write(p []byte, timeout time.Duration) (int, error) {
 	if timeout > 0 {
-		if err := self.Conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
-			return 0, err
-		}
-		defer self.Conn.SetWriteDeadline(time.Time{})
+		c.Conn.SetWriteDeadline(time.Now().Add(timeout))
 	}
-	if deadline := self.shutdown.Load(); deadline != nil {
-		if err := self.Conn.SetWriteDeadline(*deadline); err != nil {
-			return 0, err
-		}
+	if c.stopping.Load() {
+		return 0, net.ErrClosed
 	}
-	return self.Conn.Write(p)
+	return c.Conn.Write(p)
 }

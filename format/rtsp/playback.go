@@ -6,7 +6,6 @@ import (
 	"net"
 	"os"
 	"slices"
-	"strconv"
 	"sync"
 	"time"
 )
@@ -63,14 +62,14 @@ func (p *playback) route(res Response) {
 	if res.StatusCode < 200 {
 		return
 	}
-	seq, err := strconv.ParseUint(res.Headers.Get("CSeq"), 10, strconv.IntSize)
+	seq, err := res.cseq()
 	if err != nil {
 		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, r := range p.pending {
-		if r.seq == uint(seq) {
+		if r.seq == seq {
 			select {
 			case r.reply <- res:
 			default:
