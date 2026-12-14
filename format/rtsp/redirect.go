@@ -71,9 +71,6 @@ func (c *Client) followRedirect(res Response, hops int) error {
 	old.authMu.Lock()
 	c.authHeaders = nil
 	old.authMu.Unlock()
-	c.session = ""
-	c.sessionTimeout = 0
-	c.sessionFrozen = false
 	c.rtpKeepaliveTimer = time.Time{}
 	c.conn, c.brconn = next.conn, next.brconn
 	c.url, c.requestUri = next.url, next.requestUri

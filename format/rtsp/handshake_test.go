@@ -60,8 +60,8 @@ func TestHandshakeStatus(t *testing.T) {
 				_, err = c.Describe()
 				want, attempts = 403, 2
 			}
-			if err == nil || c.stage != 0 || c.session != "" || len(c.streams) != 0 || int(c.conn.cseq) != attempts {
-				t.Fatalf("err=%v stage=%d session=%q seq=%d", err, c.stage, c.session, c.conn.cseq)
+			if err == nil || c.stage != 0 || c.conn.session != "" || len(c.streams) != 0 || int(c.conn.cseq) != attempts {
+				t.Fatalf("err=%v stage=%d session=%q seq=%d", err, c.stage, c.conn.session, c.conn.cseq)
 			}
 			var status *StatusError
 			if !errors.As(err, &status) || status.Method != method || status.StatusCode != want {
@@ -74,7 +74,7 @@ func TestHandshakeStatus(t *testing.T) {
 func TestHandshakeCSeq(t *testing.T) {
 	for _, header := range []string{"", "CSeq: invalid\r\n", "CSeq: 1\r\nCSeq: 2\r\n"} {
 		c := handshakeClient(t, "RTSP/1.0 200 OK\r\n"+header+"Session: wrong\r\n\r\n")
-		if err := c.Options(); err == nil || !strings.Contains(err.Error(), "CSeq") || c.stage != 0 || c.session != "" {
+		if err := c.Options(); err == nil || !strings.Contains(err.Error(), "CSeq") || c.stage != 0 || c.conn.session != "" {
 			t.Errorf("%q: %v", header, err)
 		}
 	}
@@ -88,8 +88,8 @@ func TestHandshakeMatching(t *testing.T) {
 		t.Fatal(err)
 	}
 	streams, err := c.Describe()
-	if err != nil || len(streams) != 1 || c.session != "right" || c.authHeaders != nil || c.stage != stageDescribeDone {
-		t.Fatalf("streams=%v err=%v session=%q", streams, err, c.session)
+	if err != nil || len(streams) != 1 || c.conn.session != "right" || c.authHeaders != nil || c.stage != stageDescribeDone {
+		t.Fatalf("streams=%v err=%v session=%q", streams, err, c.conn.session)
 	}
 }
 
@@ -101,8 +101,8 @@ func TestHandshakeAuth(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if _, err := c.Describe(); err != nil || c.session != "" || c.conn.cseq != 2 {
-			t.Fatalf("err=%v session=%q", err, c.session)
+		if _, err := c.Describe(); err != nil || c.conn.session != "" || c.conn.cseq != 2 {
+			t.Fatalf("err=%v session=%q", err, c.conn.session)
 		}
 	}
 }
@@ -132,8 +132,8 @@ func TestHandshakeDeadline(t *testing.T) {
 
 func TestHandshakeEmptyDescription(t *testing.T) {
 	c := handshakeClient(t, handshakeReply(200, "1", "Session: wrong\r\n", ""))
-	if _, err := c.Describe(); err == nil || c.stage != 0 || c.session != "" {
-		t.Fatalf("err=%v stage=%d session=%q", err, c.stage, c.session)
+	if _, err := c.Describe(); err == nil || c.stage != 0 || c.conn.session != "" {
+		t.Fatalf("err=%v stage=%d session=%q", err, c.stage, c.conn.session)
 	}
 }
 
@@ -158,18 +158,18 @@ func TestHandshakeRedirect(t *testing.T) {
 			stale := handshakeReply(302, "9", "Location: %zz\r\nSession: wrong\r\n", "")
 			c := handshakeClient(t, stale+handshakeReply(302, "1", "Location: "+uri+"\r\nSession: wrong\r\n", ""))
 			defer c.Close()
-			c.session = "old"
-			c.sessionTimeout = time.Minute
-			c.sessionFrozen = true
+			c.conn.session = "old"
+			c.conn.sessionTimeout = time.Minute
+			c.conn.sessionFrozen = true
 			if options {
 				if err := c.Options(); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if streams, err := c.Describe(); err != nil || len(streams) != 1 || c.session != "" {
-				t.Fatalf("streams=%v err=%v session=%q", streams, err, c.session)
+			if streams, err := c.Describe(); err != nil || len(streams) != 1 || c.conn.session != "" {
+				t.Fatalf("streams=%v err=%v session=%q", streams, err, c.conn.session)
 			}
-			if c.sessionTimeout != 0 || c.sessionFrozen {
+			if c.conn.sessionTimeout != 0 || c.conn.sessionFrozen {
 				t.Fatal("stale session state")
 			}
 			for _, method := range []string{"OPTIONS", "DESCRIBE"} {
@@ -213,7 +213,7 @@ func TestHandshakeRedirectFailureStatus(t *testing.T) {
 			if !errors.As(err, &status) || status.Method != method || status.StatusCode != 403 || len(requests) != want {
 				t.Fatalf("err=%v requests=%d", err, len(requests))
 			}
-			if c.stage != 0 || len(c.streams) != 0 || c.session != "" || c.sessionTimeout != 0 {
+			if c.stage != 0 || len(c.streams) != 0 || c.conn.session != "" || c.conn.sessionTimeout != 0 {
 				t.Fatal("failed response applied")
 			}
 		})

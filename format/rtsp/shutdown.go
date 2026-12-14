@@ -10,8 +10,23 @@ const shutdownTimeout = time.Second
 // Teardown sends at most one TEARDOWN for the current session. It leaves
 // the transport open for Close. The active reader owns any server response.
 func (self *Client) Teardown() error {
+	return self.teardown(false)
+}
+
+func (self *Client) teardown(closing bool) error {
 	c := self.conn
-	if c == nil || self.session == "" {
+	if c == nil {
+		return nil
+	}
+	// Snapshot the session and exclude later PLAY reader registrations in
+	// one critical section. An explicit sessionless Teardown stays a no-op.
+	c.sessionMu.Lock()
+	id := c.session
+	if closing || id != "" {
+		c.stopping.Store(true)
+	}
+	c.sessionMu.Unlock()
+	if id == "" {
 		return nil
 	}
 	c.teardownOnce.Do(func() {
@@ -20,7 +35,6 @@ func (self *Client) Teardown() error {
 			limit = self.RtspTimeout
 		}
 		c.shutdownDeadline = time.Now().Add(limit)
-		c.stopping.Store(true)
 		// Bound an in-flight write before waiting for the writer lock.
 		if err := c.SetWriteDeadline(c.shutdownDeadline); err != nil {
 			c.teardownErr = err
@@ -36,7 +50,7 @@ func (self *Client) Teardown() error {
 		_, c.teardownErr = self.writeRequestLocked(Request{
 			Method: "TEARDOWN",
 			Uri:    self.requestUri,
-			Header: []string{"Session: " + self.session},
+			Header: []string{"Session: " + id},
 		}, true)
 	})
 	return c.teardownErr
@@ -48,7 +62,7 @@ func (self *Client) Close() error {
 	if self.conn == nil {
 		return nil
 	}
-	self.Teardown()
+	self.teardown(true)
 	err := self.closeTransport()
 	self.conn.readers.Wait()
 	return err

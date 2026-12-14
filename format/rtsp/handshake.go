@@ -66,8 +66,8 @@ func (self *Client) handshake(req Request) (Response, error) {
 		req.Uri = self.requestUri
 		if req.Method == "OPTIONS" {
 			req.Header = nil
-			if self.session != "" {
-				req.Header = []string{"Session: " + self.session}
+			if id := self.sessionID(); id != "" {
+				req.Header = []string{"Session: " + id}
 			}
 		}
 		res, err := self.roundTrip(req)

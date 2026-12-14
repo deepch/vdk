@@ -12,6 +12,13 @@ type connWithTimeout struct {
 	readLimit time.Time
 	net.Conn
 
+	// Session negotiation and reader registration share the shutdown boundary.
+	// Client copies point at the same connection. Never hold sessionMu for I/O.
+	sessionMu      sync.Mutex
+	session        string
+	sessionTimeout time.Duration
+	sessionFrozen  bool
+
 	authMu                  sync.Mutex
 	wmu                     sync.Mutex // serializes RTSP requests and interleaved RTCP
 	cseq                    uint

@@ -88,10 +88,6 @@ type Client struct {
 	streamsintf []av.CodecData
 	probed      []av.Packet
 	body        io.Reader
-
-	session        string
-	sessionTimeout time.Duration
-	sessionFrozen  bool
 }
 
 type Request struct {
@@ -289,8 +285,8 @@ func (self *Client) SendRtpKeepalive() (err error) {
 				Method: "OPTIONS",
 				Uri:    self.requestUri,
 			}
-			if self.session != "" {
-				req.Header = append(req.Header, "Session: "+self.session)
+			if id := self.sessionID(); id != "" {
+				req.Header = append(req.Header, "Session: "+id)
 			}
 			if err = self.WriteRequest(req); err != nil {
 				return
@@ -438,7 +434,7 @@ func (self *Client) parseHeaders(b []byte) (statusCode int, headers textproto.MI
 }
 
 func (self *Client) handleResp(res *Response) (err error) {
-	if !self.sessionFrozen && res.StatusCode >= 200 && res.StatusCode < 300 {
+	if res.StatusCode >= 200 && res.StatusCode < 300 {
 		self.updateSession(res.Headers.Get("Session"))
 	}
 	if res.StatusCode == 401 {
@@ -833,8 +829,8 @@ func (self *Client) setupStream(si int, uri string) (err error) {
 		}
 		req.Header = append(req.Header, fmt.Sprintf("Transport: RTP/AVP/TCP;unicast;interleaved=%d-%d", pair.rtp, pair.rtcp))
 	}
-	if self.session != "" {
-		req.Header = append(req.Header, "Session: "+self.session)
+	if id := self.sessionID(); id != "" {
+		req.Header = append(req.Header, "Session: "+id)
 	}
 	seq, err := self.writeRequest(req)
 	if err != nil {
@@ -1567,7 +1563,7 @@ func (self *Client) Play() (err error) {
 		Uri:    self.requestUri,
 	}
 	req.Header = append(req.Header, "Range: npt=0.000-")
-	req.Header = append(req.Header, "Session: "+self.session)
+	req.Header = append(req.Header, "Session: "+self.sessionID())
 	if self.udp != nil && self.stage >= stageWaitCodecData {
 		return fmt.Errorf("rtsp: PLAY already active over UDP")
 	}
@@ -1586,12 +1582,19 @@ func (self *Client) Play() (err error) {
 		}
 		return err
 	}
-	// Freeze negotiated values before the UDP reader can process replies concurrently.
-	self.sessionFrozen = true
+	// Register the reader before Close can begin waiting for it.
+	c := self.conn
+	c.sessionMu.Lock()
+	if c.stopping.Load() {
+		c.sessionMu.Unlock()
+		return net.ErrClosed
+	}
+	c.sessionFrozen = true
 	if self.udp != nil {
 		// The control connection now belongs to the keep-alive reader.
-		self.conn.readers.Go(self.drainRTSP)
+		c.readers.Go(self.drainRTSP)
 	}
+	c.sessionMu.Unlock()
 	if self.allCodecDataReady() {
 		self.stage = stageCodecDataDone
 	} else {
