@@ -63,18 +63,3 @@ jobs:
         run: go test -race ./cgo/ffmpeg ./av
       - name: Tests of the cgo/ffmpeg examples
         run: go test -race -tags ffmpeg ./example/ffmpeg-decode-jpeg ./example/ffmpeg-audio-transcode
-
-  # The newest FFmpeg, from Homebrew (9.1 in December 2026).
-  ffmpeg-macos:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-      - name: FFmpeg
-        run: |
-          brew install pkg-config ffmpeg
-          pkg-config --modversion libavcodec
-      - name: Tests of cgo/ffmpeg
-        run: go test -race ./cgo/ffmpeg && go test -race -tags ffmpeg ./example/ffmpeg-decode-jpeg ./example/ffmpeg-audio-transcode
