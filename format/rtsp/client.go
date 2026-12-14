@@ -56,14 +56,12 @@ type Client struct {
 	RtspTimeout         time.Duration
 	RtpTimeout          time.Duration
 	RtpKeepAliveTimeout time.Duration // Positive values override the server Session timeout.
-	rtpKeepaliveTimer   time.Time
 
 	// TransportUDP asks for RTP over UDP from the start. Without it the
 	// client asks for RTP over the RTSP connection and switches to UDP
 	// when the server answers 461 Unsupported Transport.
-	TransportUDP         bool
-	udp                  *udpTransport
-	rtpKeepaliveEnterCnt int
+	TransportUDP bool
+	udp          *udpTransport
 
 	stage int
 
@@ -103,6 +101,16 @@ type Response struct {
 	Body          []byte
 
 	Block []byte
+}
+
+// Both synchronous PLAY and the playback reader require an unambiguous CSeq.
+func (res *Response) cseq() (uint, error) {
+	values := res.Headers.Values("CSeq")
+	if len(values) != 1 {
+		return 0, fmt.Errorf("expected one CSeq, got %d", len(values))
+	}
+	seq, err := strconv.ParseUint(values[0], 10, strconv.IntSize)
+	return uint(seq), err
 }
 
 // DialTimeout connects to an rtsp:// or rtsps:// URL. For rtsps the
@@ -188,7 +196,7 @@ func (self *Client) allCodecDataReady() bool {
 // output local until all selected tracks are ready, in demux order.
 func (self *Client) probe() error {
 	deadline := time.Now().Add(10 * time.Second)
-	if self.udp == nil {
+	if self.udp == nil && self.conn.playback.Load() == nil {
 		self.conn.readLimit = deadline
 		defer func() {
 			self.conn.readLimit = time.Time{}
@@ -198,9 +206,6 @@ func (self *Client) probe() error {
 	var packets []av.Packet
 	remaining := 16 << 20
 	for n := 0; !self.allCodecDataReady(); n++ {
-		if err := self.SendRtpKeepalive(); err != nil {
-			return err
-		}
 		timeout := time.Until(deadline)
 		if n >= 4096 || timeout <= 0 {
 			return fmt.Errorf("rtsp: codec probe limit exceeded")
@@ -271,50 +276,41 @@ func (self *Client) Streams() (streams []av.CodecData, err error) {
 	return
 }
 
-func (self *Client) SendRtpKeepalive() (err error) {
-	period := self.keepAliveInterval()
-	if period > 0 {
-		if self.rtpKeepaliveTimer.IsZero() {
-			self.rtpKeepaliveTimer = time.Now()
-		} else if time.Now().Sub(self.rtpKeepaliveTimer) > period {
-			self.rtpKeepaliveTimer = time.Now()
-			if self.DebugRtsp {
-				fmt.Println("rtp: keep alive")
-			}
-			req := Request{
-				Method: "OPTIONS",
-				Uri:    self.requestUri,
-			}
-			if id := self.sessionID(); id != "" {
-				req.Header = append(req.Header, "Session: "+id)
-			}
-			if err = self.WriteRequest(req); err != nil {
-				return
-			}
-		}
-	}
-	return
-}
-
 func (self *Client) WriteRequest(req Request) error {
 	_, err := self.writeRequest(req)
 	return err
 }
 
-func (self *Client) writeRequest(req Request) (seq uint, err error) {
+func (self *Client) writeRequest(req Request) (uint, error) {
 	c := self.conn
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 	if c.stopping.Load() {
 		return 0, net.ErrClosed
 	}
-	return self.writeRequestLocked(req, false)
+	return self.writeRequestLocked(req, self.RtspTimeout, foregroundRequest)
 }
 
-func (self *Client) writeRequestLocked(req Request, final bool) (seq uint, err error) {
+type requestKind uint8
+
+const (
+	foregroundRequest requestKind = iota
+	manualRequest
+	timerRequest
+	finalRequest
+)
+
+func (self *Client) writeRequestLocked(req Request, timeout time.Duration, kind requestKind) (seq uint, err error) {
 	c := self.conn
 	c.cseq++
 	seq = c.cseq
+	p := c.playback.Load()
+	if kind == foregroundRequest && p != nil {
+		if err = p.register(seq); err != nil {
+			return
+		}
+	}
+
 	buf := &bytes.Buffer{}
 
 	fmt.Fprintf(buf, "%s %s RTSP/1.0\r\n", req.Method, req.Uri)
@@ -348,20 +344,17 @@ func (self *Client) writeRequestLocked(req Request, final bool) (seq uint, err e
 		fmt.Print("> ", string(bufout))
 	}
 
-	if final {
+	if kind == finalRequest {
 		_, err = c.Conn.Write(bufout)
-	} else {
-		_, err = c.write(bufout, self.RtspTimeout)
+		return
+	}
+	if kind == timerRequest {
+		return seq, c.writeOptions(bufout, timeout)
+	}
+	if _, err = c.write(bufout, timeout); err != nil && kind == foregroundRequest && p != nil {
+		p.forget(seq)
 	}
 	return
-}
-
-// setTimeout applies RtspTimeout. It writes only on a change: over UDP
-// another goroutine reads the connection.
-func (self *Client) setTimeout() {
-	if self.conn.Timeout != self.RtspTimeout {
-		self.conn.Timeout = self.RtspTimeout
-	}
 }
 
 type channelPair struct{ rtp, rtcp byte }
@@ -668,11 +661,18 @@ func (self *Client) poll() (res Response, err error) {
 
 // pollRaw reads one message without applying response side effects.
 func (self *Client) pollRaw() (res Response, err error) {
+	if p := self.conn.playback.Load(); p != nil {
+		return p.response(0, self.RtspTimeout)
+	}
+	return self.readWire()
+}
+
+func (self *Client) readWire() (res Response, err error) {
 	var block []byte
 	var rtsp []byte
 	var headers []byte
 
-	self.setTimeout()
+	self.conn.Timeout = self.RtspTimeout
 	for {
 		if block, rtsp, err = self.findRTSP(); err != nil {
 			return
@@ -867,6 +867,9 @@ func (self *Client) setupStream(si int, uri string) (err error) {
 // Some devices omit CSeq on SETUP. Accept that legacy response when
 // the single outstanding request cannot be contradicted by a CSeq.
 func (self *Client) waitSetup(seq uint) (Response, error) {
+	if p := self.conn.playback.Load(); p != nil {
+		return p.response(seq, self.RtspTimeout)
+	}
 	if self.RtspTimeout > 0 {
 		self.conn.readLimit = time.Now().Add(self.RtspTimeout)
 		defer func() {
@@ -1564,10 +1567,10 @@ func (self *Client) Play() (err error) {
 	}
 	req.Header = append(req.Header, "Range: npt=0.000-")
 	req.Header = append(req.Header, "Session: "+self.sessionID())
-	if self.udp != nil && self.stage >= stageWaitCodecData {
-		return fmt.Errorf("rtsp: PLAY already active over UDP")
-	}
-	if self.udp != nil && self.udp.retryPlay {
+	// A repeated PLAY uses the existing response router. Only initial
+	// attempts can leave rejected datagrams to discard on a retry.
+	initial := self.conn.playback.Load() == nil
+	if initial && self.udp != nil && self.udp.retryPlay {
 		if err := self.udp.discardBeforePlay(); err != nil {
 			return fmt.Errorf("rtsp: PLAY: %w", err)
 		}
@@ -1577,12 +1580,14 @@ func (self *Client) Play() (err error) {
 		return err
 	}
 	if err = self.waitPlay(seq); err != nil {
-		if self.udp != nil {
+		if initial && self.udp != nil {
 			self.udp.retryPlay = true
 		}
 		return err
 	}
-	// Register the reader before Close can begin waiting for it.
+	if !initial {
+		return nil
+	}
 	c := self.conn
 	c.sessionMu.Lock()
 	if c.stopping.Load() {
@@ -1590,11 +1595,10 @@ func (self *Client) Play() (err error) {
 		return net.ErrClosed
 	}
 	c.sessionFrozen = true
-	if self.udp != nil {
-		// The control connection now belongs to the keep-alive reader.
-		c.readers.Go(self.drainRTSP)
-	}
 	c.sessionMu.Unlock()
+	if err := self.startKeepalive(); err != nil {
+		return err
+	}
 	if self.allCodecDataReady() {
 		self.stage = stageCodecDataDone
 	} else {
@@ -1606,6 +1610,16 @@ func (self *Client) Play() (err error) {
 // waitPlay keeps RTP and RTCP in wire order for normal routing after PLAY.
 // UDP readers already queue datagrams from SETUP onwards.
 func (self *Client) waitPlay(seq uint) error {
+	if p := self.conn.playback.Load(); p != nil {
+		res, err := p.response(seq, self.RtspTimeout)
+		if err != nil {
+			return err
+		}
+		if res.StatusCode >= 300 {
+			return fmt.Errorf("rtsp: PLAY: status %d", res.StatusCode)
+		}
+		return self.acceptPlay(&res)
+	}
 	const maxEarlyBlocks = 1024
 	var early [][]byte
 	// Provisional responses and early media must not renew the timeout.
@@ -1633,17 +1647,17 @@ func (self *Client) waitPlay(seq uint) error {
 			}
 			continue
 		}
-		got, err := strconv.ParseUint(res.Headers.Get("CSeq"), 10, 64)
+		got, err := res.cseq()
 		if err != nil {
 			return fmt.Errorf("rtsp: PLAY: invalid CSeq: %w", err)
 		}
-		if got != uint64(seq) || (res.StatusCode >= 100 && res.StatusCode < 200) {
+		if got != seq || (res.StatusCode >= 100 && res.StatusCode < 200) {
 			continue
 		}
 		if res.StatusCode < 200 || res.StatusCode >= 300 {
 			return fmt.Errorf("rtsp: PLAY: status %d", res.StatusCode)
 		}
-		if err := self.handleResp(&res); err != nil {
+		if err := self.acceptPlay(&res); err != nil {
 			return err
 		}
 		self.earlyBlocks = append(self.earlyBlocks, early...)
@@ -1702,9 +1716,6 @@ func (self *Client) popPacket(i int) (pkt av.Packet, ok bool) {
 }
 
 func (self *Client) readPacket() (av.Packet, error) {
-	if err := self.SendRtpKeepalive(); err != nil {
-		return av.Packet{}, err
-	}
 	if len(self.probed) > 0 {
 		pkt := self.probed[0]
 		self.probed[0] = av.Packet{}
@@ -1750,7 +1761,11 @@ func (self *Client) readOne(timeout time.Duration) (pkt av.Packet, ok bool, size
 		res.Block = self.earlyBlocks[0]
 		self.earlyBlocks[0] = nil
 		self.earlyBlocks = self.earlyBlocks[1:]
-	} else if res, err = self.poll(); err != nil || len(res.Block) == 0 {
+	} else if p := self.conn.playback.Load(); p != nil {
+		if res.Block, err = p.block(timeout); err != nil {
+			return
+		}
+	} else if res, err = self.pollRaw(); err != nil || len(res.Block) == 0 {
 		return
 	}
 	size = len(res.Block)

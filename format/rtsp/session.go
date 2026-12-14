@@ -16,19 +16,28 @@ func (c *Client) sessionID() string {
 	return c.conn.session
 }
 
-// A later SETUP or PLAY can refine the timeout for the same session.
-// A missing or malformed parameter leaves the last valid value intact.
 func (c *Client) updateSession(header string) {
+	c.applySession(header, false)
+}
+
+// A later SETUP or PLAY can refine the timeout for the same session.
+// Report whether the header supplied a valid timeout. A missing or
+// malformed parameter leaves the last valid value intact.
+func (c *Client) applySession(header string, matchedPlay bool) bool {
 	id, params, _ := strings.Cut(header, ";")
 	id = strings.TrimSpace(id)
 	if id == "" {
-		return
+		return false
 	}
 	conn := c.conn
 	conn.sessionMu.Lock()
 	defer conn.sessionMu.Unlock()
-	if conn.sessionFrozen || conn.stopping.Load() || (conn.session != "" && conn.session != id) {
-		return
+	if conn.stopping.Load() || (conn.session != "" && conn.session != id) {
+		return false
+	}
+	// A matched repeat PLAY can only refine the already negotiated ID.
+	if conn.sessionFrozen && (!matchedPlay || conn.session == "") {
+		return false
 	}
 	conn.session = id
 	for param := range strings.SplitSeq(params, ";") {
@@ -39,9 +48,10 @@ func (c *Client) updateSession(header string) {
 		seconds, err := strconv.ParseUint(strings.TrimSpace(value), 10, 64)
 		if err == nil && seconds > 0 && seconds <= math.MaxInt64/uint64(time.Second) {
 			conn.sessionTimeout = time.Duration(seconds) * time.Second
-			return
+			return true
 		}
 	}
+	return false
 }
 
 func (c *Client) keepAliveInterval() time.Duration {

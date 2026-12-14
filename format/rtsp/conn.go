@@ -8,7 +8,9 @@ import (
 )
 
 type connWithTimeout struct {
-	Timeout   time.Duration
+	Timeout   time.Duration // reader only
+	keepalive keepaliveState
+	playback  atomic.Pointer[playback]
 	readLimit time.Time
 	net.Conn
 

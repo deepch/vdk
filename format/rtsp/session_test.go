@@ -3,44 +3,53 @@ package rtsp
 import (
 	"bufio"
 	"fmt"
+	"io"
+	"net"
 	"net/textproto"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 func TestSessionSetup(t *testing.T) {
-	const body = "v=0\r\nm=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=control:a\r\nm=audio 0 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\na=control:b\r\n"
-	responses := fmt.Sprintf("RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: %d\r\n\r\n%s", len(body), body) +
-		"RTSP/1.0 200 OK\r\nCSeq: 2\r\nSession: abc ;timeout=20\r\n\r\n" +
-		"RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: abc;timeout=8\r\n\r\n" +
-		"RTSP/1.0 200 OK\r\nCSeq: 4\r\nSession: abc\r\n\r\n"
-	rec := new(setupRecorder)
-	c := Client{requestUri: "rtsp://cam/live", conn: &connWithTimeout{Conn: rec}, brconn: bufio.NewReader(strings.NewReader(responses))}
-	if _, err := c.Describe(); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Setup([]int{0, 1}); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Play(); err != nil {
-		t.Fatal(err)
-	}
-	// Replies processed by the control reader after PLAY cannot renegotiate the interval.
-	if err := c.handleResp(&Response{StatusCode: 200, Headers: textproto.MIMEHeader{"Session": {"abc;timeout=60"}}}); err != nil {
-		t.Fatal(err)
-	}
-	if got := c.keepAliveInterval(); got != 4*time.Second {
-		t.Fatalf("interval after PLAY = %v, want 4s", got)
-	}
-	c.rtpKeepaliveTimer = time.Now().Add(-5 * time.Second)
-	if err := c.SendRtpKeepalive(); err != nil {
-		t.Fatal(err)
-	}
-	got := rec.requests.String()
-	if strings.Count(got, "\r\nSession: abc\r\n") != 3 || !strings.Contains(got, "OPTIONS ") {
-		t.Fatalf("expected bare ID on second SETUP, PLAY and OPTIONS, got %q", got)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		const body = "v=0\r\nm=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=control:a\r\nm=audio 0 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\na=control:b\r\n"
+		responses := fmt.Sprintf("RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: %d\r\n\r\n%s", len(body), body) +
+			"RTSP/1.0 200 OK\r\nCSeq: 2\r\nSession: abc ;timeout=20\r\n\r\n" +
+			"RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: abc;timeout=8\r\n\r\n" +
+			"RTSP/1.0 200 OK\r\nCSeq: 4\r\nSession: abc\r\n\r\n"
+		a, b := net.Pipe()
+		defer a.Close()
+		defer b.Close()
+		rec := &setupRecorder{Conn: a}
+		c := Client{requestUri: "rtsp://cam/live", conn: &connWithTimeout{Conn: rec}, brconn: bufio.NewReader(io.MultiReader(strings.NewReader(responses), a))}
+		if _, err := c.Describe(); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Setup([]int{0, 1}); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Play(); err != nil {
+			t.Fatal(err)
+		}
+		// Replies processed by the control reader after PLAY cannot renegotiate the interval.
+		if err := c.handleResp(&Response{StatusCode: 200, Headers: textproto.MIMEHeader{"Session": {"abc;timeout=60"}}}); err != nil {
+			t.Fatal(err)
+		}
+		if got := c.keepAliveInterval(); got != 4*time.Second {
+			t.Fatalf("interval after PLAY = %v, want 4s", got)
+		}
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		if err := c.SendRtpKeepalive(); err != nil {
+			t.Fatal(err)
+		}
+		got := rec.requests.String()
+		if strings.Count(got, "\r\nSession: abc\r\n") != 3 || !strings.Contains(got, "OPTIONS ") {
+			t.Fatalf("expected bare ID on second SETUP, PLAY and OPTIONS, got %q", got)
+		}
+	})
 }
 
 func TestSessionRejected(t *testing.T) {

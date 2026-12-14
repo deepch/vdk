@@ -102,31 +102,3 @@ func TestProbeAACConfig(t *testing.T) {
 		}
 	}
 }
-
-func TestProbeKeepalive(t *testing.T) {
-	c := probeClient(t, bytes.Join([][]byte{
-		block(1, 8, true, 1, 0, []byte{1, 2, 3, 4}),
-		block(1, 8, true, 2, 160, []byte{5, 6, 7, 8}),
-		block(0, 96, false, 1, 0, udpTestSPS),
-		block(0, 96, false, 2, 0, udpTestPPS),
-	}, nil))
-	c.RtpKeepAliveTimeout = time.Millisecond
-	c.rtpKeepaliveTimer = time.Now().Add(-time.Second)
-	if _, err := c.Streams(); err != nil {
-		t.Fatal(err)
-	}
-	if c.conn.cseq == 0 {
-		t.Error("no OPTIONS during probe")
-	}
-	for _, first := range []byte{1, 5} {
-		before := c.conn.cseq
-		time.Sleep(5 * c.RtpKeepAliveTimeout)
-		pkt, err := c.ReadPacket()
-		if err != nil || len(pkt.Data) == 0 || pkt.Data[0] != first {
-			t.Fatalf("replayed packet %v, %v", pkt, err)
-		}
-		if c.conn.cseq != before+1 {
-			t.Errorf("expected one OPTIONS while replaying packet %d", first)
-		}
-	}
-}

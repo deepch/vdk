@@ -183,7 +183,9 @@ func TestShutdownUDPChallenge(t *testing.T) {
 		c, peer := shutdownClient(t)
 		c.url = &url.URL{User: url.UserPassword("viewer", "test")}
 		c.udp = newUDPTransport(net.IPv4(127, 0, 0, 1))
-		c.conn.readers.Go(c.drainRTSP)
+		if err := c.startKeepalive(); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := io.WriteString(peer, challenge); err != nil {
 			t.Fatal(err)
 		}

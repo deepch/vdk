@@ -40,6 +40,7 @@ func (self *Client) teardown(closing bool) error {
 			c.teardownErr = err
 			return
 		}
+		c.stopKeepalive(false)
 		c.wmu.Lock()
 		defer c.wmu.Unlock()
 		// A racing writer may have installed its own deadline before seeing stopping.
@@ -51,7 +52,7 @@ func (self *Client) teardown(closing bool) error {
 			Method: "TEARDOWN",
 			Uri:    self.requestUri,
 			Header: []string{"Session: " + id},
-		}, true)
+		}, 0, finalRequest)
 	})
 	return c.teardownErr
 }
@@ -83,7 +84,7 @@ func (self *Client) closeTransport() error {
 			timer := time.AfterFunc(time.Until(deadline), func() { tc.NetConn().Close() })
 			defer timer.Stop()
 		}
-		c.closeErr = c.Conn.Close()
+		c.closeErr = c.stopKeepalive(true)
 		if self.udp != nil {
 			self.udp.close()
 		}

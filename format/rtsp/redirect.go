@@ -5,7 +5,6 @@ import (
 	"net"
 	"net/url"
 	"strings"
-	"time"
 )
 
 func defaultRTSPPort(u *url.URL) {
@@ -71,7 +70,6 @@ func (c *Client) followRedirect(res Response, hops int) error {
 	old.authMu.Lock()
 	c.authHeaders = nil
 	old.authMu.Unlock()
-	c.rtpKeepaliveTimer = time.Time{}
 	c.conn, c.brconn = next.conn, next.brconn
 	c.url, c.requestUri = next.url, next.requestUri
 	c.tlsConfig = next.tlsConfig

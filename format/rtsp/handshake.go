@@ -21,6 +21,13 @@ func (e *StatusError) Error() string {
 // A single deadline covers the write, early media and all interim responses.
 func (self *Client) roundTrip(req Request) (Response, error) {
 	conn := self.conn
+	if p := conn.playback.Load(); p != nil {
+		seq, err := self.writeRequest(req)
+		if err != nil {
+			return Response{}, err
+		}
+		return p.response(seq, self.RtspTimeout)
+	}
 	if self.RtspTimeout > 0 {
 		conn.readLimit = time.Now().Add(self.RtspTimeout)
 		defer func() {
