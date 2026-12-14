@@ -202,6 +202,9 @@ func (self *Client) probe() error {
 	var packets []av.Packet
 	remaining := 16 << 20
 	for n := 0; !self.allCodecDataReady(); n++ {
+		if err := self.SendRtpKeepalive(); err != nil {
+			return err
+		}
 		timeout := time.Until(deadline)
 		if n >= 4096 || timeout <= 0 {
 			return fmt.Errorf("rtsp: codec probe limit exceeded")
@@ -1501,6 +1504,12 @@ func (self *Client) readPacket() (av.Packet, error) {
 	if err := self.SendRtpKeepalive(); err != nil {
 		return av.Packet{}, err
 	}
+	if len(self.probed) > 0 {
+		pkt := self.probed[0]
+		self.probed[0] = av.Packet{}
+		self.probed = self.probed[1:]
+		return pkt, nil
+	}
 	for {
 		pkt, ok, _, err := self.readOne(self.RtspTimeout)
 		if ok || err != nil {
@@ -1546,12 +1555,6 @@ func (self *Client) readOne(timeout time.Duration) (pkt av.Packet, ok bool, size
 
 func (self *Client) ReadPacket() (pkt av.Packet, err error) {
 	if err = self.prepare(stageCodecDataDone); err != nil {
-		return
-	}
-	if len(self.probed) > 0 {
-		pkt = self.probed[0]
-		self.probed[0] = av.Packet{}
-		self.probed = self.probed[1:]
 		return
 	}
 	return self.readPacket()
