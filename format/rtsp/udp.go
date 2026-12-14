@@ -205,7 +205,7 @@ func (self *Stream) validRTP(p []byte) bool {
 	return len(p) >= 12 && p[0]&0xc0 == 0x80 && int(p[1]&0x7f) == self.Sdp.PayloadType
 }
 
-// drainRTSP reads the RTSP answers (keep-alives, PLAY) while the media
+// drainRTSP reads the RTSP answers (keep-alives) while the media
 // comes over UDP, and reports when the connection breaks. Read timeouts
 // are normal here: the connection is idle between keep-alives.
 func (self *Client) drainRTSP() {

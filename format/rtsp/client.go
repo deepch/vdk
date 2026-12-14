@@ -81,6 +81,7 @@ type Client struct {
 	// reason as wmu. Nil on a zero Client.
 	bitrate     *bitrateWindow
 	brconn      *bufio.Reader
+	earlyRTP    [][]byte
 	requestUri  string
 	cseq        uint
 	streams     []*Stream
@@ -274,13 +275,19 @@ func (self *Client) SendRtpKeepalive() (err error) {
 	return
 }
 
-func (self *Client) WriteRequest(req Request) (err error) {
+func (self *Client) WriteRequest(req Request) error {
+	_, err := self.writeRequest(req)
+	return err
+}
+
+func (self *Client) writeRequest(req Request) (seq uint, err error) {
 	if self.wmu != nil {
 		self.wmu.Lock()
 		defer self.wmu.Unlock()
 	}
 	self.setTimeout()
 	self.cseq++
+	seq = self.cseq
 
 	buf := &bytes.Buffer{}
 
@@ -626,13 +633,19 @@ func (self *Client) readResp(b []byte) (res Response, err error) {
 			return
 		}
 	}
-	if err = self.handleResp(&res); err != nil {
-		return
-	}
 	return
 }
 
 func (self *Client) poll() (res Response, err error) {
+	res, err = self.pollRaw()
+	if err == nil && res.Block == nil {
+		err = self.handleResp(&res)
+	}
+	return
+}
+
+// pollRaw reads one message without applying response side effects.
+func (self *Client) pollRaw() (res Response, err error) {
 	var block []byte
 	var rtsp []byte
 	var headers []byte
@@ -1374,11 +1387,18 @@ func (self *Client) Play() (err error) {
 	}
 	req.Header = append(req.Header, "Range: npt=0.000-")
 	req.Header = append(req.Header, "Session: "+self.session)
-	if err = self.WriteRequest(req); err != nil {
-		return
+	if self.udp != nil && self.stage >= stageWaitCodecData {
+		return fmt.Errorf("rtsp: PLAY already active over UDP")
+	}
+	seq, err := self.writeRequest(req)
+	if err != nil {
+		return err
+	}
+	if err = self.waitPlay(seq); err != nil {
+		return err
 	}
 	if self.udp != nil {
-		// Media comes over UDP; the RTSP answers are read aside.
+		// The control connection now belongs to the keep-alive reader.
 		go self.drainRTSP()
 	}
 	if self.allCodecDataReady() {
@@ -1387,6 +1407,43 @@ func (self *Client) Play() (err error) {
 		self.stage = stageWaitCodecData
 	}
 	return
+}
+
+// waitPlay keeps interleaved RTP in wire order until PLAY succeeds.
+// UDP readers already queue datagrams from SETUP onwards.
+func (self *Client) waitPlay(seq uint) error {
+	const maxEarlyRTP = 1024
+	var early [][]byte
+	for {
+		res, err := self.pollRaw()
+		if err != nil {
+			return fmt.Errorf("rtsp: PLAY: %w", err)
+		}
+		if len(res.Block) > 0 {
+			if self.udp == nil && res.Block[1]%2 == 0 {
+				if len(early)+len(self.earlyRTP) >= maxEarlyRTP {
+					return fmt.Errorf("rtsp: PLAY: too many early RTP packets")
+				}
+				early = append(early, res.Block)
+			}
+			continue
+		}
+		got, err := strconv.ParseUint(res.Headers.Get("CSeq"), 10, 64)
+		if err != nil {
+			return fmt.Errorf("rtsp: PLAY: invalid CSeq: %w", err)
+		}
+		if got != uint64(seq) || (res.StatusCode >= 100 && res.StatusCode < 200) {
+			continue
+		}
+		if res.StatusCode < 200 || res.StatusCode >= 300 {
+			return fmt.Errorf("rtsp: PLAY: status %d", res.StatusCode)
+		}
+		if err := self.handleResp(&res); err != nil {
+			return err
+		}
+		self.earlyRTP = append(self.earlyRTP, early...)
+		return nil
+	}
 }
 
 func (self *Client) Teardown() (err error) {
@@ -1497,12 +1554,14 @@ func (self *Client) readPacket() (pkt av.Packet, err error) {
 		}
 
 		var res Response
-		for {
+		if len(self.earlyRTP) > 0 {
+			res.Block = self.earlyRTP[0]
+			self.earlyRTP[0] = nil
+			self.earlyRTP = self.earlyRTP[1:]
+		}
+		for len(res.Block) == 0 {
 			if res, err = self.poll(); err != nil {
 				return
-			}
-			if len(res.Block) > 0 {
-				break
 			}
 		}
 
