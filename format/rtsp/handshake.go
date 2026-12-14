@@ -1,0 +1,103 @@
+package rtsp
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"time"
+)
+
+// StatusError reports a final RTSP status that stopped the handshake.
+type StatusError struct {
+	Method     string
+	StatusCode int
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("rtsp: %s: status %d", e.Method, e.StatusCode)
+}
+
+// roundTrip matches one pre-PLAY request without applying response side effects.
+// A single deadline covers the write, early media and all interim responses.
+func (self *Client) roundTrip(req Request) (Response, error) {
+	conn := self.conn
+	if self.RtspTimeout > 0 {
+		conn.readLimit = time.Now().Add(self.RtspTimeout)
+		defer func() {
+			conn.readLimit = time.Time{}
+			conn.SetReadDeadline(time.Time{})
+		}()
+	}
+	seq, err := self.writeRequest(req)
+	if err != nil {
+		return Response{}, fmt.Errorf("rtsp: %s: %w", req.Method, err)
+	}
+	for {
+		if d := conn.readLimit; !d.IsZero() && !time.Now().Before(d) {
+			return Response{}, fmt.Errorf("rtsp: %s: %w", req.Method, os.ErrDeadlineExceeded)
+		}
+		res, err := self.pollRaw()
+		if err != nil {
+			return Response{}, fmt.Errorf("rtsp: %s: %w", req.Method, err)
+		}
+		// Only PLAY has a media queue for negotiated channels.
+		if len(res.Block) > 0 {
+			continue
+		}
+		values := res.Headers.Values("CSeq")
+		if len(values) != 1 {
+			return Response{}, fmt.Errorf("rtsp: %s: expected one CSeq", req.Method)
+		}
+		got, err := strconv.ParseUint(values[0], 10, 64)
+		if err != nil {
+			return Response{}, fmt.Errorf("rtsp: %s: invalid CSeq: %w", req.Method, err)
+		}
+		if got != uint64(seq) || (res.StatusCode >= 100 && res.StatusCode < 200) {
+			continue
+		}
+		return res, nil
+	}
+}
+
+// handshake keeps the original request budgets. OPTIONS may establish
+// authentication or redirect the subsequent DESCRIBE without another OPTIONS.
+func (self *Client) handshake(req Request) (Response, error) {
+	for attempt := 1; ; attempt++ {
+		req.Uri = self.requestUri
+		res, err := self.roundTrip(req)
+		if err != nil {
+			return Response{}, err
+		}
+		if res.StatusCode >= 200 && res.StatusCode < 300 {
+			if req.Method == "DESCRIBE" && len(res.Body) == 0 {
+				return Response{}, fmt.Errorf("rtsp: DESCRIBE: empty body (status %d)", res.StatusCode)
+			}
+			return res, self.handleResp(&res)
+		}
+		status := &StatusError{Method: req.Method, StatusCode: res.StatusCode}
+		if attempt == 2 {
+			return Response{}, status
+		}
+		switch res.StatusCode {
+		case 401:
+			if err = self.handle401(&res); err != nil {
+				return Response{}, fmt.Errorf("%w: %w", status, err)
+			}
+			if self.authHeaders == nil {
+				return Response{}, status
+			}
+		case 302:
+			if err = self.handle302(&res); err != nil {
+				return Response{}, fmt.Errorf("%w: %w", status, err)
+			}
+		default:
+			if req.Method == "DESCRIBE" {
+				continue
+			}
+			return Response{}, status
+		}
+		if req.Method == "OPTIONS" {
+			return res, nil
+		}
+	}
+}
