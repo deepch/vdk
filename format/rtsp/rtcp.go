@@ -34,7 +34,7 @@ func (self *Client) WriteRTCP(idx int8, data []byte) error {
 		return self.udp.writeRTCP(si, data)
 	}
 	frame := make([]byte, 4, 4+len(data))
-	frame[0], frame[1] = '$', byte(si*2+1)
+	frame[0], frame[1] = '$', self.channels[si].rtcp
 	binary.BigEndian.PutUint16(frame[2:], uint16(len(data)))
 	frame = append(frame, data...)
 	if self.wmu != nil {

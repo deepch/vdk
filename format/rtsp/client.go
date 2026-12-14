@@ -69,6 +69,7 @@ type Client struct {
 
 	setupIdx []int
 	setupMap []int
+	channels []channelPair // indexed by SDP stream, immutable after TCP SETUP
 
 	authHeaders func(method string) []string
 
@@ -355,14 +356,34 @@ func (self *Client) setTimeout() {
 	}
 }
 
-func (self *Client) parseBlockHeader(h []byte) (length int, no int, valid bool) {
+type channelPair struct{ rtp, rtcp byte }
+
+// channelStream resolves the wire ID independently of track order and parity.
+func (self *Client) channelStream(id byte) (si int, rtcp bool, ok bool) {
+	if self.channels == nil {
+		return int(id) / 2, id%2 != 0, int(id)/2 < len(self.streams)
+	}
+	for i, p := range self.channels {
+		if p == (channelPair{}) { // stream not set up
+			continue
+		}
+		switch id {
+		case p.rtp:
+			return i, false, true
+		case p.rtcp:
+			return i, true, true
+		}
+	}
+	return 0, false, false
+}
+
+func (self *Client) parseBlockHeader(h []byte) (length int, si int, valid bool) {
 	length = int(h[2])<<8 + int(h[3])
-	no = int(h[1])
-	if no/2 >= len(self.streams) {
+	si, rtcp, ok := self.channelStream(h[1])
+	if !ok {
 		return
 	}
-
-	if no%2 == 0 { // rtp
+	if !rtcp {
 		if length < 8 {
 			return
 		}
@@ -372,14 +393,13 @@ func (self *Client) parseBlockHeader(h []byte) (length int, no int, valid bool) 
 			return
 		}
 
-		stream := self.streams[no/2]
+		stream := self.streams[si]
 		if int(h[5]&0x7f) != stream.Sdp.PayloadType {
 			return
 		}
 
 		// The timestamp is not checked: a camera that resets its clock
 		// mid-session would otherwise be skipped forever.
-	} else { // rtcp
 	}
 
 	valid = true
@@ -758,6 +778,7 @@ func (self *Client) Setup(idx []int) (err error) {
 		self.setupMap[i] = -1
 	}
 	self.setupIdx = idx
+	self.channels = make([]channelPair, len(self.streams))
 
 	for i, si := range idx {
 		self.setupMap[si] = i
@@ -809,6 +830,7 @@ func (self *Client) setupStream(si int, uri string) (err error) {
 	}
 	req := Request{Method: "SETUP", Uri: uri}
 	var rtp, rtcp *net.UDPConn
+	var pair channelPair
 	if self.udp != nil {
 		if rtp, rtcp, err = self.udp.listenPair(); err != nil {
 			return
@@ -816,7 +838,11 @@ func (self *Client) setupStream(si int, uri string) (err error) {
 		port := rtp.LocalAddr().(*net.UDPAddr).Port
 		req.Header = append(req.Header, fmt.Sprintf("Transport: RTP/AVP;unicast;client_port=%d-%d", port, port+1))
 	} else {
-		req.Header = append(req.Header, fmt.Sprintf("Transport: RTP/AVP/TCP;unicast;interleaved=%d-%d", si*2, si*2+1))
+		pair, err = self.freeChannelPair(si)
+		if err != nil {
+			return
+		}
+		req.Header = append(req.Header, fmt.Sprintf("Transport: RTP/AVP/TCP;unicast;interleaved=%d-%d", pair.rtp, pair.rtcp))
 	}
 	if self.session != "" {
 		req.Header = append(req.Header, "Session: "+self.session)
@@ -841,8 +867,70 @@ func (self *Client) setupStream(si int, uri string) (err error) {
 		}
 		serverRTP, serverRTCP := serverPorts(transport)
 		self.udp.start(si, rtp, rtcp, serverRTP, serverRTCP)
+	} else {
+		return self.bindChannels(si, pair, res.Headers.Get("Transport"))
 	}
 	return
+}
+
+func (self *Client) freeChannelPair(si int) (channelPair, error) {
+	// An earlier SETUP may have taken this stream's preferred pair.
+	for n := range 128 {
+		id := byte((si + n) * 2)
+		_, _, rtpUsed := self.channelStream(id)
+		_, _, rtcpUsed := self.channelStream(id + 1)
+		if !rtpUsed && !rtcpUsed {
+			return channelPair{id, id + 1}, nil
+		}
+	}
+
+	return channelPair{}, fmt.Errorf("rtsp: no free interleaved channel pair")
+}
+
+// Keep the proposed pair if the server omits interleaved.
+func (self *Client) bindChannels(si int, pair channelPair, transport string) error {
+	found := false
+	for _, param := range strings.Split(transport, ";") {
+		key, value, _ := strings.Cut(param, "=")
+		if !strings.EqualFold(strings.TrimSpace(key), "interleaved") {
+			continue
+		}
+		a, b, explicit := strings.Cut(value, "-")
+		r, errR := strconv.ParseUint(strings.TrimSpace(a), 10, 8)
+		if errR != nil {
+			return fmt.Errorf("rtsp: invalid interleaved channels %q", value)
+		}
+		var c uint64
+		if explicit {
+			var err error
+			c, err = strconv.ParseUint(strings.TrimSpace(b), 10, 8)
+			if err != nil || r == c {
+				return fmt.Errorf("rtsp: invalid interleaved channels %q", value)
+			}
+		} else {
+			// RFC 2326 section 10.12 reserves the first free channel above RTP for RTCP.
+			for c = r + 1; c <= 255; c++ {
+				if _, _, used := self.channelStream(byte(c)); !used {
+					break
+				}
+			}
+			if c > 255 {
+				return fmt.Errorf("rtsp: no free RTCP channel above %d", r)
+			}
+		}
+		pair = channelPair{byte(r), byte(c)}
+		for _, id := range []byte{pair.rtp, pair.rtcp} {
+			if _, _, used := self.channelStream(id); used {
+				return fmt.Errorf("rtsp: interleaved channel %d already in use", id)
+			}
+		}
+		if found {
+			return fmt.Errorf("rtsp: duplicate interleaved parameter")
+		}
+		found = true
+	}
+	self.channels[si] = pair
+	return nil
 }
 
 func md5hash(s string) string {
@@ -1505,19 +1593,17 @@ func (self *Client) Close() (err error) {
 }
 
 func (self *Client) handleBlock(block []byte) (pkt av.Packet, ok bool, err error) {
-	_, blockno, _ := self.parseBlockHeader(block)
-	if blockno%2 != 0 {
+	i, rtcp, known := self.channelStream(block[1])
+	if !known {
+		return pkt, false, fmt.Errorf("rtsp: unknown interleaved channel %d", block[1])
+	}
+	if rtcp {
 		if self.DebugRtp {
 			fmt.Println("rtsp: rtcp block len", len(block)-4)
 		}
 		return
 	}
 
-	i := blockno / 2
-	if i >= len(self.streams) {
-		err = fmt.Errorf("rtsp: block no=%d invalid", blockno)
-		return
-	}
 	stream := self.streams[i]
 
 	herr := stream.handleRtpPacket(block[4:])
