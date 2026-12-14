@@ -499,6 +499,12 @@ func (self *Track) GetAVC1Conf() (conf *AVC1Conf) {
 	return
 }
 
+func (self *Track) GetHV1Conf() (conf *HV1Conf) {
+	atom := FindChildren(self, HVCC)
+	conf, _ = atom.(*HV1Conf)
+	return
+}
+
 func (self *Track) GetElemStreamDesc() (esds *ElemStreamDesc) {
 	atom := FindChildren(self, ESDS)
 	esds, _ = atom.(*ElemStreamDesc)

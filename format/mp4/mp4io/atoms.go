@@ -28,8 +28,15 @@ func (self AVC1Desc) Tag() Tag {
 // 0x31766568
 const HEV1 = Tag(0x68766331)
 
+// HEV1InBand is the 'hev1' sample entry. Parameter sets for that entry
+// may sit in the samples. HEV1 stays 'hvc1', which is what the muxer writes.
+const HEV1InBand = Tag(0x68657631)
+
 func (self HV1Desc) Tag() Tag {
-	return HEV1
+	if self.Format == 0 {
+		return HEV1
+	}
+	return self.Format
 }
 
 // const HVC1 = Tag(0x68766331)
@@ -1828,13 +1835,18 @@ func (self *SampleDesc) Unmarshal(b []byte, offset int) (n int, err error) {
 				}
 				self.AVC1Desc = atom
 			}
-		case HEV1:
+		case HEV1, HEV1InBand:
 			{
 				atom := &HV1Desc{}
 				if _, err = atom.Unmarshal(b[n:n+size], offset+n); err != nil {
-					err = parseErr("hec1", n+offset, err)
+					name := "hec1"
+					if tag == HEV1InBand {
+						name = "hev1"
+					}
+					err = parseErr(name, n+offset, err)
 					return
 				}
+				atom.Format = tag
 				self.HV1Desc = atom
 			}
 		case MP4A:
@@ -2052,6 +2064,7 @@ func (self MP4ADesc) Children() (r []Atom) {
 }
 
 type HV1Desc struct {
+	Format               Tag // zero marshals as HEV1 ('hvc1')
 	DataRefIdx           int16
 	Version              int16
 	Revision             int16
@@ -2097,7 +2110,7 @@ func (self AVC1Desc) Marshal(b []byte) (n int) {
 	return
 }
 func (self HV1Desc) Marshal(b []byte) (n int) {
-	pio.PutU32BE(b[4:], uint32(HEV1))
+	pio.PutU32BE(b[4:], uint32(self.Tag()))
 	n += self.marshal(b[8:]) + 8
 	pio.PutU32BE(b[0:], uint32(n))
 	return
