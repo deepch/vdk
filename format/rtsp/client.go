@@ -857,11 +857,28 @@ func (self *Client) bindChannels(si int, pair channelPair, transport string) err
 		if !strings.EqualFold(strings.TrimSpace(key), "interleaved") {
 			continue
 		}
-		a, b, _ := strings.Cut(value, "-")
+		a, b, explicit := strings.Cut(value, "-")
 		r, errR := strconv.ParseUint(strings.TrimSpace(a), 10, 8)
-		c, errC := strconv.ParseUint(strings.TrimSpace(b), 10, 8)
-		if errR != nil || errC != nil || r == c {
+		if errR != nil {
 			return fmt.Errorf("rtsp: invalid interleaved channels %q", value)
+		}
+		var c uint64
+		if explicit {
+			var err error
+			c, err = strconv.ParseUint(strings.TrimSpace(b), 10, 8)
+			if err != nil || r == c {
+				return fmt.Errorf("rtsp: invalid interleaved channels %q", value)
+			}
+		} else {
+			// RFC 2326 section 10.12 reserves the first free channel above RTP for RTCP.
+			for c = r + 1; c <= 255; c++ {
+				if _, _, used := self.channelStream(byte(c)); !used {
+					break
+				}
+			}
+			if c > 255 {
+				return fmt.Errorf("rtsp: no free RTCP channel above %d", r)
+			}
 		}
 		pair = channelPair{byte(r), byte(c)}
 		for _, id := range []byte{pair.rtp, pair.rtcp} {

@@ -66,7 +66,7 @@ func TestNegotiatedChannels(t *testing.T) {
 }
 
 func TestSetupChannelValidation(t *testing.T) {
-	for _, tr := range []string{"4-4", "256-1", "1-256", "4-x", "5-6", "6-4", "4", "1-2;interleaved=3-4", ""} {
+	for _, tr := range []string{"4-4", "256-1", "1-256", "4-x", "5-6", "6-4", "4", "7-", "255", "256", "1-2;interleaved=3-4", ""} {
 		c, _, _ := channelClient(";interleaved=4-5", ";interleaved="+tr)
 		if err := c.Setup([]int{0, 1}); err == nil {
 			t.Errorf("accepted %q", tr)
@@ -91,5 +91,44 @@ func TestChannelProposalAfterRemap(t *testing.T) {
 	}
 	if _, _, ok := c.parseBlockHeader(block(2, pcmaPT, true, 1, 100, []byte{42})); !ok {
 		t.Fatal("lost alternate proposal")
+	}
+}
+
+func TestSingleInterleavedChannel(t *testing.T) {
+	for _, tc := range []struct {
+		first     string
+		rtp, rtcp byte
+	}{
+		{"8-9", 0, 1},
+		{"0-1", 4, 5},
+		{"5-6", 4, 7},
+		{"0-1", 254, 255},
+	} {
+		t.Run(fmt.Sprintf("%s_then_%d", tc.first, tc.rtp), func(t *testing.T) {
+			c, in, out := channelClient(";interleaved="+tc.first, fmt.Sprintf(";interleaved=%d", tc.rtp))
+			if err := c.Setup([]int{0, 1}); err != nil {
+				t.Fatal(err)
+			}
+			rr := []byte{0x80, 201, 0, 1, 0, 0, 0, 1}
+			frame := append([]byte{'$', tc.rtcp, 0, 8}, rr...)
+			if _, si, ok := c.parseBlockHeader(frame); !ok || si != 1 {
+				t.Fatalf("RTCP channel %d resolved to stream %d, valid %v", tc.rtcp, si, ok)
+			}
+			in.Write(frame)
+			audio := block(1, pcmaPT, true, 1, 100, []byte{42})
+			audio[1] = tc.rtp
+			in.Write(audio)
+			pkt, err := c.readPacket()
+			if err != nil || pkt.Idx != 1 || !bytes.Equal(pkt.Data, []byte{42}) {
+				t.Fatalf("read %+v, %v", pkt, err)
+			}
+			out.Reset()
+			if err := c.WriteRTCP(pkt.Idx, rr); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(out.Bytes(), frame) {
+				t.Fatalf("feedback %x, want %x", out.Bytes(), frame)
+			}
+		})
 	}
 }
