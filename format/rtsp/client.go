@@ -1343,7 +1343,19 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 		if self.Sdp.Type == av.H265 {
 			err = self.handleH265Payload(payload)
 		} else {
+			seq := binary.BigEndian.Uint16(packet[2:4])
+			ssrc := binary.BigEndian.Uint32(packet[8:12])
+			// Only consecutive FU-A packets from one source can form a NAL.
+			if self.fuStarted && (seq != self.fuNextSeq || ssrc != self.fuSSRC ||
+				len(payload) < 2 || payload[0]&0x1f != 28) {
+				self.fuStarted = false
+				self.fuBuffer = nil
+			}
 			err = self.handleH264Payload(timestamp, payload)
+			if self.fuStarted {
+				self.fuNextSeq = seq + 1
+				self.fuSSRC = ssrc
+			}
 		}
 		if err != nil {
 			return
