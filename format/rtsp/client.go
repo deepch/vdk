@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/textproto"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -82,6 +83,7 @@ type Client struct {
 	// reason as wmu. Nil on a zero Client.
 	bitrate     *bitrateWindow
 	brconn      *bufio.Reader
+	earlyBlocks [][]byte
 	requestUri  string
 	setupBase   controlBase
 	cseq        uint
@@ -305,13 +307,19 @@ func (self *Client) SendRtpKeepalive() (err error) {
 	return
 }
 
-func (self *Client) WriteRequest(req Request) (err error) {
+func (self *Client) WriteRequest(req Request) error {
+	_, err := self.writeRequest(req)
+	return err
+}
+
+func (self *Client) writeRequest(req Request) (seq uint, err error) {
 	if self.wmu != nil {
 		self.wmu.Lock()
 		defer self.wmu.Unlock()
 	}
 	self.setTimeout()
 	self.cseq++
+	seq = self.cseq
 
 	buf := &bytes.Buffer{}
 
@@ -676,13 +684,19 @@ func (self *Client) readResp(b []byte) (res Response, err error) {
 			return
 		}
 	}
-	if err = self.handleResp(&res); err != nil {
-		return
-	}
 	return
 }
 
 func (self *Client) poll() (res Response, err error) {
+	res, err = self.pollRaw()
+	if err == nil && res.Block == nil {
+		err = self.handleResp(&res)
+	}
+	return
+}
+
+// pollRaw reads one message without applying response side effects.
+func (self *Client) pollRaw() (res Response, err error) {
 	var block []byte
 	var rtsp []byte
 	var headers []byte
@@ -1557,11 +1571,26 @@ func (self *Client) Play() (err error) {
 	}
 	req.Header = append(req.Header, "Range: npt=0.000-")
 	req.Header = append(req.Header, "Session: "+self.session)
-	if err = self.WriteRequest(req); err != nil {
-		return
+	if self.udp != nil && self.stage >= stageWaitCodecData {
+		return fmt.Errorf("rtsp: PLAY already active over UDP")
+	}
+	if self.udp != nil && self.udp.retryPlay {
+		if err := self.udp.discardBeforePlay(); err != nil {
+			return fmt.Errorf("rtsp: PLAY: %w", err)
+		}
+	}
+	seq, err := self.writeRequest(req)
+	if err != nil {
+		return err
+	}
+	if err = self.waitPlay(seq); err != nil {
+		if self.udp != nil {
+			self.udp.retryPlay = true
+		}
+		return err
 	}
 	if self.udp != nil {
-		// Media comes over UDP; the RTSP answers are read aside.
+		// The control connection now belongs to the keep-alive reader.
 		go self.drainRTSP()
 	}
 	if self.allCodecDataReady() {
@@ -1570,6 +1599,54 @@ func (self *Client) Play() (err error) {
 		self.stage = stageWaitCodecData
 	}
 	return
+}
+
+// waitPlay keeps RTP and RTCP in wire order for normal routing after PLAY.
+// UDP readers already queue datagrams from SETUP onwards.
+func (self *Client) waitPlay(seq uint) error {
+	const maxEarlyBlocks = 1024
+	var early [][]byte
+	// Provisional responses and early media must not renew the timeout.
+	if self.RtspTimeout > 0 {
+		self.conn.readLimit = time.Now().Add(self.RtspTimeout)
+		defer func() {
+			self.conn.readLimit = time.Time{}
+			self.conn.SetReadDeadline(time.Time{})
+		}()
+	}
+	for {
+		if d := self.conn.readLimit; !d.IsZero() && !time.Now().Before(d) {
+			return fmt.Errorf("rtsp: PLAY: %w", os.ErrDeadlineExceeded)
+		}
+		res, err := self.pollRaw()
+		if err != nil {
+			return fmt.Errorf("rtsp: PLAY: %w", err)
+		}
+		if len(res.Block) > 0 {
+			if self.udp == nil {
+				if len(early)+len(self.earlyBlocks) >= maxEarlyBlocks {
+					return fmt.Errorf("rtsp: PLAY: too many early interleaved blocks")
+				}
+				early = append(early, res.Block)
+			}
+			continue
+		}
+		got, err := strconv.ParseUint(res.Headers.Get("CSeq"), 10, 64)
+		if err != nil {
+			return fmt.Errorf("rtsp: PLAY: invalid CSeq: %w", err)
+		}
+		if got != uint64(seq) || (res.StatusCode >= 100 && res.StatusCode < 200) {
+			continue
+		}
+		if res.StatusCode < 200 || res.StatusCode >= 300 {
+			return fmt.Errorf("rtsp: PLAY: status %d", res.StatusCode)
+		}
+		if err := self.handleResp(&res); err != nil {
+			return err
+		}
+		self.earlyBlocks = append(self.earlyBlocks, early...)
+		return nil
+	}
 }
 
 func (self *Client) Teardown() (err error) {
@@ -1687,7 +1764,11 @@ func (self *Client) readOne(timeout time.Duration) (pkt av.Packet, ok bool, size
 		return
 	}
 	var res Response
-	if res, err = self.poll(); err != nil || len(res.Block) == 0 {
+	if len(self.earlyBlocks) > 0 {
+		res.Block = self.earlyBlocks[0]
+		self.earlyBlocks[0] = nil
+		self.earlyBlocks = self.earlyBlocks[1:]
+	} else if res, err = self.poll(); err != nil || len(res.Block) == 0 {
 		return
 	}
 	size = len(res.Block)
