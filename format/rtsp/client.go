@@ -82,6 +82,7 @@ type Client struct {
 	bitrate     *bitrateWindow
 	brconn      *bufio.Reader
 	requestUri  string
+	setupBase   controlBase
 	cseq        uint
 	streams     []*Stream
 	streamsintf []av.CodecData
@@ -761,12 +762,14 @@ func (self *Client) Setup(idx []int) (err error) {
 	for i, si := range idx {
 		self.setupMap[si] = i
 
-		uri := ""
 		control := self.streams[si].Sdp.Control
-		if strings.HasPrefix(control, "rtsp://") {
-			uri = control
-		} else {
-			uri = self.requestUri + "/" + control
+		ref, parseErr := url.Parse(control)
+		if parseErr != nil {
+			return fmt.Errorf("rtsp: invalid control URI: %w", parseErr)
+		}
+		uri := control
+		if !ref.IsAbs() {
+			uri = self.setupBase.resolve(ref)
 		}
 		err = self.setupStream(si, uri)
 		if errors.Is(err, errTransportUnsupported) && i == 0 && self.udp == nil {
@@ -847,6 +850,48 @@ func md5hash(s string) string {
 	return hex.EncodeToString(h[:])
 }
 
+type controlBase struct {
+	uri      url.URL
+	fallback bool
+}
+
+// setupBaseURL resolves DESCRIBE metadata without changing the session URI.
+func setupBaseURL(request string, headers textproto.MIMEHeader) (controlBase, error) {
+	base, err := url.Parse(request)
+	if err != nil {
+		return controlBase{}, err
+	}
+	for _, key := range []string{"Content-Base", "Content-Location"} {
+		value := headers.Get(key)
+		if value == "" {
+			continue
+		}
+		ref, err := url.Parse(value)
+		if err != nil || (key == "Content-Base" && !ref.IsAbs()) {
+			continue
+		}
+		u := base.ResolveReference(ref)
+		if u.Host != "" && (u.Scheme == "rtsp" || u.Scheme == "rtsps") {
+			u.User = nil
+			return controlBase{uri: *u}, nil
+		}
+	}
+	base.User = nil
+	return controlBase{uri: *base, fallback: true}, nil
+}
+
+func (b controlBase) resolve(ref *url.URL) string {
+	base := b.uri
+	// Historically a track under /live is requested as /live/track.
+	if b.fallback && ref.Path != "" && !strings.HasSuffix(base.EscapedPath(), "/") {
+		if base.RawPath != "" {
+			base.RawPath += "/"
+		}
+		base.Path += "/"
+	}
+	return base.ResolveReference(ref).String()
+}
+
 func (self *Client) Describe() (streams []sdp.Media, err error) {
 	var res Response
 
@@ -871,6 +916,10 @@ func (self *Client) Describe() (streams []sdp.Media, err error) {
 		return
 	}
 
+	self.setupBase, err = setupBaseURL(self.requestUri, res.Headers)
+	if err != nil {
+		return
+	}
 	body := string(res.Body)
 
 	if self.DebugRtsp {
