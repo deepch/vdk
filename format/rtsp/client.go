@@ -67,7 +67,8 @@ type Client struct {
 	udp                  *udpTransport
 	rtpKeepaliveEnterCnt int
 
-	stage int
+	reconnect *ReconnectOptions
+	stage     int
 
 	setupIdx []int
 	setupMap []int
@@ -124,6 +125,9 @@ func DialTLSTimeout(uri string, timeout time.Duration, config *tls.Config) (self
 }
 
 func dialContext(ctx context.Context, uri string, timeout time.Duration, config *tls.Config) (self *Client, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var URL *url.URL
 	if URL, err = url.Parse(uri); err != nil {
 		return
@@ -476,7 +480,27 @@ func (self *Client) handle302(res *Response) (err error) {
 		return err
 	}
 
-	newConnect, err := dialContext(self.conn.ctx, newLocation, 0, nil)
+	var timeout time.Duration
+	var config *tls.Config
+	if o := self.reconnect; o != nil {
+		timeout, config = o.Timeout, o.TLSConfig
+		// The target may be a different authority. Never carry the original
+		// client's identity or cached TLS sessions to another server.
+		if config != nil {
+			target, parseErr := url.Parse(newLocation)
+			if parseErr != nil {
+				return parseErr
+			}
+			if target.Scheme != self.url.Scheme || !strings.EqualFold(target.Host, self.url.Host) {
+				config = config.Clone()
+				config.ServerName = ""
+				config.Certificates = nil
+				config.GetClientCertificate = nil
+				config.ClientSessionCache = nil
+			}
+		}
+	}
+	newConnect, err := dialContext(self.conn.ctx, newLocation, timeout, config)
 	if err != nil {
 		return err
 	}
@@ -742,6 +766,11 @@ func (self *Client) ReadResponse() (res Response, err error) {
 	for {
 		if res, err = self.poll(); err != nil {
 			return
+		}
+		// Do not let a subsequent request mask a refusal with EOF and
+		// trigger a transport retry. Leave authentication and SETUP to Client.
+		if self.reconnect != nil && self.stage < stageDescribeDone && res.StatusCode >= 400 && res.StatusCode != 401 {
+			return res, fmt.Errorf("rtsp: handshake: status %d", res.StatusCode)
 		}
 		if res.StatusCode > 0 {
 			return
@@ -1673,10 +1702,7 @@ func (self *Client) Teardown() (err error) {
 }
 
 func (self *Client) Close() (err error) {
-	if self.conn.stopCancel != nil {
-		self.conn.stopCancel()
-	}
-	err = self.conn.Conn.Close()
+	err = self.conn.Close()
 	if self.udp != nil {
 		self.udp.close()
 	}

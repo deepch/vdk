@@ -14,6 +14,13 @@ type connWithTimeout struct {
 	net.Conn
 }
 
+func (self *connWithTimeout) Close() error {
+	if self.stopCancel != nil {
+		self.stopCancel()
+	}
+	return self.Conn.Close()
+}
+
 func (self *connWithTimeout) Read(p []byte) (n int, err error) {
 	deadline := self.readLimit
 	if self.Timeout > 0 && (deadline.IsZero() || time.Until(deadline) > self.Timeout) {

@@ -215,6 +215,7 @@ func (r *ReconnectReader) open() error {
 		return err
 	}
 	r.client = c
+	c.reconnect = &r.opts
 	c.RtspTimeout, c.RtpKeepAliveTimeout = o.Timeout, o.KeepAlive
 	c.TransportUDP, c.DisableAudio, c.Headers = o.TransportUDP, o.DisableAudio, o.Headers
 	if err = c.Options(); err != nil {
