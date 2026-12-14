@@ -6,18 +6,23 @@ import (
 )
 
 type connWithTimeout struct {
-	Timeout time.Duration
+	Timeout   time.Duration
+	readLimit time.Time
 	net.Conn
 }
 
-func (self connWithTimeout) Read(p []byte) (n int, err error) {
-	if self.Timeout > 0 {
-		self.Conn.SetReadDeadline(time.Now().Add(self.Timeout))
+func (self *connWithTimeout) Read(p []byte) (n int, err error) {
+	deadline := self.readLimit
+	if self.Timeout > 0 && (deadline.IsZero() || time.Until(deadline) > self.Timeout) {
+		deadline = time.Now().Add(self.Timeout)
+	}
+	if !deadline.IsZero() {
+		self.Conn.SetReadDeadline(deadline)
 	}
 	return self.Conn.Read(p)
 }
 
-func (self connWithTimeout) Write(p []byte) (n int, err error) {
+func (self *connWithTimeout) Write(p []byte) (n int, err error) {
 	if self.Timeout > 0 {
 		self.Conn.SetWriteDeadline(time.Now().Add(self.Timeout))
 	}
