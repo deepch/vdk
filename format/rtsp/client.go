@@ -1417,13 +1417,14 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 		|                             ....                              |
 		+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 	*/
-	if len(packet) < 8 {
+	if len(packet) < 12 {
+		self.aacPartial = aacFragmentState{}
 		err = fmt.Errorf("rtp: packet too short")
 		return
 	}
 
 	timestamp := binary.BigEndian.Uint32(packet[4:8])
-	if self.ssrc != nil && len(packet) >= 12 {
+	if self.ssrc != nil {
 		self.ssrc.Store(1<<32 | uint64(binary.BigEndian.Uint32(packet[8:12])))
 	}
 
@@ -1555,7 +1556,9 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 		}
 
 	case av.AAC:
-		return self.handleAACPayload(timestamp, packet[payloadOffset:end])
+		seq := binary.BigEndian.Uint16(packet[2:4])
+		ssrc := binary.BigEndian.Uint32(packet[8:12])
+		return self.handleAACPayload(timestamp, seq, ssrc, packet[1]&0x80 != 0, packet[payloadOffset:end])
 
 	default:
 		self.out = append(self.out, frame{data: append([]byte(nil), payload...), ts: timestamp})
