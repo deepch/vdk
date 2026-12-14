@@ -1,6 +1,7 @@
 package rtsp
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -15,6 +16,10 @@ import (
 const maxPlaybackBlocks = 64
 const maxPendingRequests = 32
 
+// ErrMediaQueueFull indicates that ReadResponse cannot reach the reply
+// until ReadPacket drains media. Retry ReadResponse after making space.
+var ErrMediaQueueFull = errors.New("rtsp: media queue full; read packets before retrying ReadResponse")
+
 type pendingRequest struct {
 	seq     uint
 	reply   chan Response
@@ -23,6 +28,7 @@ type pendingRequest struct {
 
 type playback struct {
 	blocks  chan []byte
+	full    chan struct{}
 	cancel  chan struct{}
 	done    chan struct{}
 	err     error // published by closing done and blocks
@@ -90,7 +96,12 @@ func (p *playback) response(seq uint, timeout time.Duration) (Response, error) {
 	if target == nil {
 		return Response{}, fmt.Errorf("rtsp: no outstanding request")
 	}
-	defer p.forget(target.seq)
+	retry := false
+	defer func() {
+		if !retry {
+			p.forget(target.seq)
+		}
+	}()
 	var expired <-chan time.Time
 	if timeout > 0 {
 		timer := time.NewTimer(timeout)
@@ -100,6 +111,20 @@ func (p *playback) response(seq uint, timeout time.Duration) (Response, error) {
 	select {
 	case res := <-target.reply:
 		return res, nil
+	case <-p.full:
+		// A reply already buffered before the queue filled takes precedence.
+		select {
+		case res := <-target.reply:
+			return res, nil
+		default:
+		}
+		if seq == 0 {
+			p.mu.Lock()
+			target.waiting = false
+			p.mu.Unlock()
+			retry = true
+		}
+		return Response{}, ErrMediaQueueFull
 	case <-p.done:
 		// A peer may close immediately after its final response.
 		select {
@@ -161,11 +186,23 @@ func (p *playback) run(reader *Client) {
 		if reader.udp != nil {
 			continue
 		}
+		// Signal only while actually blocked. Keep ownership of this
+		// block until a consumer frees space or Close cancels the reader.
 		select {
 		case p.blocks <- res.Block:
-		case <-p.cancel:
-			p.err = net.ErrClosed
-			return
+			continue
+		default:
+		}
+		for {
+			select {
+			case p.blocks <- res.Block:
+			case p.full <- struct{}{}:
+				continue
+			case <-p.cancel:
+				p.err = net.ErrClosed
+				return
+			}
+			break
 		}
 	}
 }

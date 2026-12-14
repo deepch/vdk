@@ -416,3 +416,93 @@ func TestKeepaliveRepeatedPlay(t *testing.T) {
 		expectMethod(t, r, "OPTIONS", 5)
 	})
 }
+
+func TestKeepaliveResponseBehindMedia(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, b, r := keepalivePipe(t, false, 10*time.Second)
+		playPipe(t, c, b, r)
+		done := make(chan error, 1)
+		go func() {
+			done <- c.WriteRequest(Request{Method: "GET_PARAMETER", Uri: c.requestUri, Header: []string{"Session: camera"}})
+		}()
+		expectMethod(t, r, "GET_PARAMETER", 2)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			for i := range maxPlaybackBlocks + 1 {
+				if _, err := b.Write(block(1, 8, true, uint16(i+1), uint32(i*160), []byte{byte(i)})); err != nil {
+					done <- err
+					return
+				}
+			}
+			_, err := fmt.Fprint(b, "RTSP/1.0 200 OK\r\nCSeq: 2\r\n\r\n")
+			done <- err
+		}()
+		read := make(chan error, 1)
+		go func() { _, err := c.ReadResponse(); read <- err }()
+		select {
+		case err := <-read:
+			if !errors.Is(err, ErrMediaQueueFull) {
+				t.Fatalf("expected queue full, got %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("ReadResponse stalled behind media")
+		}
+		for i := range maxPlaybackBlocks + 1 {
+			pkt, err := c.ReadPacket()
+			if err != nil || len(pkt.Data) != 1 || pkt.Data[0] != byte(i) {
+				t.Fatalf("packet %d: %x %v", i, pkt.Data, err)
+			}
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		res, err := c.ReadResponse()
+		if err != nil || res.Headers.Get("CSeq") != "2" {
+			t.Fatalf("retry: %v %v", res, err)
+		}
+	})
+}
+
+func TestKeepaliveTeardownAtLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, b, r := keepalivePipe(t, false, 10*time.Second)
+		playPipe(t, c, b, r)
+		done := make(chan error, 1)
+		for i := range maxPendingRequests {
+			go func() {
+				done <- c.WriteRequest(Request{Method: "GET_PARAMETER", Uri: c.requestUri, Header: []string{"Session: camera"}})
+			}()
+			expectMethod(t, r, "GET_PARAMETER", i+2)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		go func() { done <- c.Teardown() }()
+		expectMethod(t, r, "TEARDOWN", maxPendingRequests+2)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestKeepaliveInterruptOptions(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, b, r := keepalivePipe(t, false, 100*time.Millisecond)
+		playPipe(t, c, b, r)
+		time.Sleep(110 * time.Millisecond)
+		synctest.Wait()
+		start := time.Now()
+		done := make(chan error, 1)
+		go func() { done <- c.Teardown() }()
+		synctest.Wait()
+		expectMethod(t, r, "TEARDOWN", 3)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("waited %v for stuck OPTIONS", elapsed)
+		}
+	})
+}

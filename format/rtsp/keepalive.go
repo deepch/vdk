@@ -8,11 +8,12 @@ import (
 
 // Per connection, so a codec change never duplicates the timer or CSeq.
 type keepaliveState struct {
-	mu     sync.Mutex
-	stop   chan struct{}
-	done   chan struct{}
-	closed bool
-	last   time.Time
+	mu      sync.Mutex
+	stop    chan struct{}
+	done    chan struct{}
+	closed  bool
+	writing bool
+	last    time.Time
 }
 
 func (c *Client) keepAliveInterval() time.Duration {
@@ -57,7 +58,7 @@ func (c *Client) SendRtpKeepalive() error {
 	}
 	c.conn.wmu.Lock()
 	defer c.conn.wmu.Unlock()
-	_, err := c.writeRequestLocked(c.keepaliveRequest(), keepaliveTimeout(c.RtspTimeout), false)
+	_, err := c.writeRequestLocked(c.keepaliveRequest(), keepaliveTimeout(c.RtspTimeout), manualRequest)
 	return err
 }
 
@@ -85,6 +86,7 @@ func (c *Client) startKeepalive() error {
 	if p == nil {
 		p = &playback{
 			blocks: make(chan []byte, maxPlaybackBlocks),
+			full:   make(chan struct{}),
 			cancel: make(chan struct{}),
 			done:   make(chan struct{}),
 		}
@@ -124,7 +126,7 @@ func (c *Client) startKeepalive() error {
 					return
 				default:
 				}
-				_, err := writer.writeRequestLocked(req, timeout, false)
+				_, err := writer.writeRequestLocked(req, timeout, timerRequest)
 				writer.conn.wmu.Unlock()
 				if err != nil {
 					// A partial request cannot be retried on this byte stream.
@@ -151,6 +153,11 @@ func (c *connWithTimeout) stopKeepalive(closeConn bool) error {
 		}
 	}
 	if k.stop != nil {
+		if k.writing && !closeConn {
+			// Interrupt OPTIONS before joining. TEARDOWN reinstalls the
+			// original absolute deadline after obtaining the writer lock.
+			c.SetWriteDeadline(time.Now())
+		}
 		close(k.stop)
 		k.stop = nil
 	}
@@ -170,6 +177,32 @@ func (c *connWithTimeout) stopKeepalive(closeConn bool) error {
 			k.done = nil
 		}
 		k.mu.Unlock()
+	}
+	return err
+}
+
+// Serialize deadline installation with cancellation, never the write itself.
+// A cancelled write that sent no bytes leaves the stream usable for TEARDOWN.
+func (c *connWithTimeout) writeOptions(data []byte, timeout time.Duration) error {
+	k := &c.keepalive
+	k.mu.Lock()
+	if k.stop == nil {
+		k.mu.Unlock()
+		return nil
+	}
+	if err := c.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+		k.mu.Unlock()
+		return err
+	}
+	k.writing = true
+	k.mu.Unlock()
+	n, err := c.Conn.Write(data)
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.writing = false
+	c.SetWriteDeadline(time.Time{})
+	if n == 0 && k.stop == nil {
+		return nil
 	}
 	return err
 }

@@ -278,15 +278,24 @@ func (self *Client) writeRequest(req Request) (uint, error) {
 	c := self.conn
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
-	return self.writeRequestLocked(req, self.RtspTimeout, true)
+	return self.writeRequestLocked(req, self.RtspTimeout, foregroundRequest)
 }
 
-func (self *Client) writeRequestLocked(req Request, timeout time.Duration, foreground bool) (seq uint, err error) {
+type requestKind uint8
+
+const (
+	foregroundRequest requestKind = iota
+	manualRequest
+	timerRequest
+	finalRequest
+)
+
+func (self *Client) writeRequestLocked(req Request, timeout time.Duration, kind requestKind) (seq uint, err error) {
 	c := self.conn
 	c.cseq++
 	seq = c.cseq
 	p := c.playback.Load()
-	if foreground && p != nil {
+	if kind == foregroundRequest && p != nil {
 		if err = p.register(seq); err != nil {
 			return
 		}
@@ -320,7 +329,10 @@ func (self *Client) writeRequestLocked(req Request, timeout time.Duration, foreg
 		fmt.Print("> ", string(bufout))
 	}
 
-	if _, err = c.write(bufout, timeout); err != nil && foreground && p != nil {
+	if kind == timerRequest {
+		return seq, c.writeOptions(bufout, timeout)
+	}
+	if _, err = c.write(bufout, timeout); err != nil && kind == foregroundRequest && p != nil {
 		p.forget(seq)
 	}
 
@@ -1646,9 +1658,9 @@ func (self *Client) Teardown() (err error) {
 		Uri:    self.requestUri,
 	}
 	req.Header = append(req.Header, "Session: "+self.session)
-	if err = self.WriteRequest(req); err != nil {
-		return
-	}
+	self.conn.wmu.Lock()
+	defer self.conn.wmu.Unlock()
+	_, err = self.writeRequestLocked(req, 0, finalRequest)
 	return
 }
 
