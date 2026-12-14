@@ -88,7 +88,7 @@ func TestProbeDeadline(t *testing.T) {
 func TestProbeAACConfig(t *testing.T) {
 	for _, config := range []string{"", "a=fmtp:96 config=12\r\n"} {
 		body := "v=0\r\nm=audio 0 RTP/AVP 96\r\na=rtpmap:96 MPEG4-GENERIC/48000/2\r\n" + config
-		c := probeClient(t, []byte(fmt.Sprintf("RTSP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(body), body)))
+		c := probeClient(t, []byte(fmt.Sprintf("RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: %d\r\n\r\n%s", len(body), body)))
 		if _, err := c.Describe(); err != nil {
 			t.Fatal(err)
 		}

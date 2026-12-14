@@ -3,6 +3,7 @@ package rtsp
 import (
 	"bufio"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/url"
@@ -194,5 +195,36 @@ func TestShutdownUDPChallenge(t *testing.T) {
 		if got := <-wire; !strings.HasPrefix(got, "TEARDOWN rtsp://cam/live RTSP/1.0\r\n") {
 			t.Fatalf("request = %q", got)
 		}
+	}
+}
+
+func TestShutdownAfterRedirect(t *testing.T) {
+	const body = "v=0\r\nm=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=control:a\r\n"
+	target, requests := redirectServer(t, []string{
+		fmt.Sprintf("200 OK\r\nContent-Length: %d\r\n\r\n%s", len(body), body),
+		"200 OK\r\nSession: current;timeout=60\r\n\r\n",
+		"200 OK\r\n\r\n",
+	})
+	source, old := redirectServer(t, []string{moved(target + "/new"), "200 OK\r\n\r\n"})
+	c := redirectDial(t, source)
+	c.session = "previous"
+	if _, err := c.Describe(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetupAll(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	<-old // initial DESCRIBE
+	if req, ok := <-old; ok {
+		t.Fatalf("request to retired transport: %s", req.line)
+	}
+	<-requests // redirected DESCRIBE
+	<-requests // SETUP
+	req := <-requests
+	if req.line != "TEARDOWN "+target+"/new RTSP/1.0" || req.header.Get("Session") != "current" || req.header.Get("CSeq") != "4" {
+		t.Fatalf("unexpected final request: %+v", req)
 	}
 }
