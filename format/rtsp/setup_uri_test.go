@@ -28,6 +28,8 @@ func TestSetupControlURI(t *testing.T) {
 		{"root", base, "/track?x=1", "rtsp://media/track?x=1"},
 		{"secure base", "Content-Base: rtsps://user@media/base/\r\n", "a", "rtsps://media/base/a"},
 		{"fallback", "", "a", "rtsp://cam/live/a"},
+		{"query fallback", "", "?track=1", "rtsp://cam/live?track=1"},
+		{"query with location", location, "?track=1", "rtsp://other/path/video.sdp?track=1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const uri = "rtsp://cam/live"
@@ -50,5 +52,39 @@ func TestSetupControlURI(t *testing.T) {
 				t.Errorf("session URI changed to %q", c.requestUri)
 			}
 		})
+	}
+}
+
+func (r *setupRecorder) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 554}
+}
+
+func TestSetupControlURIRetry461(t *testing.T) {
+	const body = "v=0\r\nm=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=control:a\r\n"
+	responses := fmt.Sprintf("RTSP/1.0 200 OK\r\nContent-Base: rtsp://media/base/\r\nContent-Length: %d\r\n\r\n%s", len(body), body) +
+		"RTSP/1.0 461 Unsupported Transport\r\nCSeq: 2\r\n\r\n" +
+		"RTSP/1.0 200 OK\r\nCSeq: 3\r\n\r\n"
+	rec := new(setupRecorder)
+	c := Client{requestUri: "rtsp://cam/live", conn: &connWithTimeout{Conn: rec}, brconn: bufio.NewReader(strings.NewReader(responses))}
+	defer func() {
+		if c.udp != nil {
+			c.udp.close()
+		}
+	}()
+	if _, err := c.Describe(); err != nil {
+		t.Fatal(err)
+	}
+	rec.requests.Reset()
+	if err := c.Setup([]int{0}); err != nil {
+		t.Fatal(err)
+	}
+	requests := strings.Split(strings.TrimSuffix(rec.requests.String(), "\r\n\r\n"), "\r\n\r\n")
+	if len(requests) != 2 {
+		t.Fatalf("expected two SETUP requests, got %q", requests)
+	}
+	for i, transport := range []string{"RTP/AVP/TCP;unicast;interleaved=", "RTP/AVP;unicast;client_port="} {
+		if !strings.HasPrefix(requests[i], "SETUP rtsp://media/base/a RTSP/1.0\r\n") || !strings.Contains(requests[i], "Transport: "+transport) {
+			t.Errorf("unexpected request %d: %q", i+1, requests[i])
+		}
 	}
 }

@@ -82,7 +82,7 @@ type Client struct {
 	bitrate     *bitrateWindow
 	brconn      *bufio.Reader
 	requestUri  string
-	setupBase   *url.URL
+	setupBase   controlBase
 	cseq        uint
 	streams     []*Stream
 	streamsintf []av.CodecData
@@ -734,7 +734,7 @@ func (self *Client) Setup(idx []int) (err error) {
 		}
 		uri := control
 		if !ref.IsAbs() {
-			uri = self.setupBase.ResolveReference(ref).String()
+			uri = self.setupBase.resolve(ref)
 		}
 		err = self.setupStream(si, uri)
 		if errors.Is(err, errTransportUnsupported) && i == 0 && self.udp == nil {
@@ -815,11 +815,16 @@ func md5hash(s string) string {
 	return hex.EncodeToString(h[:])
 }
 
+type controlBase struct {
+	uri      url.URL
+	fallback bool
+}
+
 // setupBaseURL resolves DESCRIBE metadata without changing the session URI.
-func setupBaseURL(request string, headers textproto.MIMEHeader) (*url.URL, error) {
+func setupBaseURL(request string, headers textproto.MIMEHeader) (controlBase, error) {
 	base, err := url.Parse(request)
 	if err != nil {
-		return nil, err
+		return controlBase{}, err
 	}
 	for _, key := range []string{"Content-Base", "Content-Location"} {
 		value := headers.Get(key)
@@ -833,18 +838,23 @@ func setupBaseURL(request string, headers textproto.MIMEHeader) (*url.URL, error
 		u := base.ResolveReference(ref)
 		if u.Host != "" && (u.Scheme == "rtsp" || u.Scheme == "rtsps") {
 			u.User = nil
-			return u, nil
+			return controlBase{uri: *u}, nil
 		}
 	}
 	base.User = nil
+	return controlBase{uri: *base, fallback: true}, nil
+}
+
+func (b controlBase) resolve(ref *url.URL) string {
+	base := b.uri
 	// Historically a track under /live is requested as /live/track.
-	if !strings.HasSuffix(base.EscapedPath(), "/") {
+	if b.fallback && ref.Path != "" && !strings.HasSuffix(base.EscapedPath(), "/") {
 		if base.RawPath != "" {
 			base.RawPath += "/"
 		}
 		base.Path += "/"
 	}
-	return base, nil
+	return base.ResolveReference(ref).String()
 }
 
 func (self *Client) Describe() (streams []sdp.Media, err error) {
