@@ -17,7 +17,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -54,17 +53,17 @@ type Client struct {
 
 	SkipErrRtpBlock bool
 
-	RtspTimeout         time.Duration
-	RtpTimeout          time.Duration
+	RtspTimeout time.Duration
+	RtpTimeout  time.Duration
+	// Set before PLAY. Non-positive values disable periodic OPTIONS on
+	// TCP and use the 25-second default on UDP.
 	RtpKeepAliveTimeout time.Duration
-	rtpKeepaliveTimer   time.Time
 
 	// TransportUDP asks for RTP over UDP from the start. Without it the
 	// client asks for RTP over the RTSP connection and switches to UDP
 	// when the server answers 461 Unsupported Transport.
-	TransportUDP         bool
-	udp                  *udpTransport
-	rtpKeepaliveEnterCnt int
+	TransportUDP bool
+	udp          *udpTransport
 
 	stage int
 
@@ -76,17 +75,12 @@ type Client struct {
 
 	url  *url.URL
 	conn *connWithTimeout
-	// wmu serializes writes to conn (requests and WriteRTCP); a pointer
-	// because HandleCodecDataChange copies the Client.
-	wmu *sync.Mutex
-	// bitrate is the session payload window; a pointer for the same
-	// reason as wmu. Nil on a zero Client.
+	// Shared across HandleCodecDataChange copies.
 	bitrate     *bitrateWindow
 	brconn      *bufio.Reader
 	earlyBlocks [][]byte
 	requestUri  string
 	setupBase   controlBase
-	cseq        uint
 	streams     []*Stream
 	streamsintf []av.CodecData
 	probed      []av.Packet
@@ -166,7 +160,6 @@ func DialTLSTimeout(uri string, timeout time.Duration, config *tls.Config) (self
 
 	self = &Client{
 		conn:            connt,
-		wmu:             &sync.Mutex{},
 		bitrate:         newBitrateWindow(),
 		brconn:          bufio.NewReaderSize(connt, 256),
 		url:             URL,
@@ -206,9 +199,6 @@ func (self *Client) probe() error {
 	var packets []av.Packet
 	remaining := 16 << 20
 	for n := 0; !self.allCodecDataReady(); n++ {
-		if err := self.SendRtpKeepalive(); err != nil {
-			return err
-		}
 		timeout := time.Until(deadline)
 		if n >= 4096 || timeout <= 0 {
 			return fmt.Errorf("rtsp: codec probe limit exceeded")
@@ -279,52 +269,26 @@ func (self *Client) Streams() (streams []av.CodecData, err error) {
 	return
 }
 
-func (self *Client) SendRtpKeepalive() (err error) {
-	period := self.RtpKeepAliveTimeout
-	if period <= 0 && self.udp != nil {
-		period = udpKeepAlive
-	}
-	if period > 0 {
-		if self.rtpKeepaliveTimer.IsZero() {
-			self.rtpKeepaliveTimer = time.Now()
-		} else if time.Now().Sub(self.rtpKeepaliveTimer) > period {
-			self.rtpKeepaliveTimer = time.Now()
-			if self.DebugRtsp {
-				fmt.Println("rtp: keep alive")
-			}
-			req := Request{
-				Method: "OPTIONS",
-				Uri:    self.requestUri,
-			}
-			if self.session != "" {
-				req.Header = append(req.Header, "Session: "+self.session)
-			}
-			if err = self.WriteRequest(req); err != nil {
-				return
-			}
-		}
-	}
-	return
-}
-
 func (self *Client) WriteRequest(req Request) error {
 	_, err := self.writeRequest(req)
 	return err
 }
 
-func (self *Client) writeRequest(req Request) (seq uint, err error) {
-	if self.wmu != nil {
-		self.wmu.Lock()
-		defer self.wmu.Unlock()
-	}
-	self.setTimeout()
-	self.cseq++
-	seq = self.cseq
+func (self *Client) writeRequest(req Request) (uint, error) {
+	return self.writeTimed(req, self.RtspTimeout)
+}
+
+func (self *Client) writeTimed(req Request, timeout time.Duration) (seq uint, err error) {
+	c := self.conn
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	c.cseq++
+	seq = c.cseq
 
 	buf := &bytes.Buffer{}
 
 	fmt.Fprintf(buf, "%s %s RTSP/1.0\r\n", req.Method, req.Uri)
-	fmt.Fprintf(buf, "CSeq: %d\r\n", self.cseq)
+	fmt.Fprintf(buf, "CSeq: %d\r\n", seq)
 
 	if self.authHeaders != nil {
 		headers := self.authHeaders(req.Method)
@@ -349,19 +313,11 @@ func (self *Client) writeRequest(req Request) (seq uint, err error) {
 		fmt.Print("> ", string(bufout))
 	}
 
-	if _, err = self.conn.Write(bufout); err != nil {
+	if _, err = c.write(bufout, timeout); err != nil {
 		return
 	}
 
 	return
-}
-
-// setTimeout applies RtspTimeout. It writes only on a change: over UDP
-// another goroutine reads the connection.
-func (self *Client) setTimeout() {
-	if self.conn.Timeout != self.RtspTimeout {
-		self.conn.Timeout = self.RtspTimeout
-	}
 }
 
 type channelPair struct{ rtp, rtcp byte }
@@ -701,7 +657,7 @@ func (self *Client) pollRaw() (res Response, err error) {
 	var rtsp []byte
 	var headers []byte
 
-	self.setTimeout()
+	self.conn.Timeout = self.RtspTimeout
 	for {
 		if block, rtsp, err = self.findRTSP(); err != nil {
 			return
@@ -728,6 +684,9 @@ func (self *Client) pollRaw() (res Response, err error) {
 }
 
 func (self *Client) ReadResponse() (res Response, err error) {
+	if self.udp != nil && self.stage >= stageWaitCodecData {
+		return res, fmt.Errorf("rtsp: UDP control reader already active")
+	}
 	for {
 		if res, err = self.poll(); err != nil {
 			return
@@ -1589,6 +1548,9 @@ func (self *Client) Play() (err error) {
 		}
 		return err
 	}
+	if err := self.startKeepalive(); err != nil {
+		return err
+	}
 	if self.udp != nil {
 		// The control connection now belongs to the keep-alive reader.
 		go self.drainRTSP()
@@ -1650,6 +1612,7 @@ func (self *Client) waitPlay(seq uint) error {
 }
 
 func (self *Client) Teardown() (err error) {
+	self.conn.stopKeepalive(false)
 	req := Request{
 		Method: "TEARDOWN",
 		Uri:    self.requestUri,
@@ -1662,7 +1625,7 @@ func (self *Client) Teardown() (err error) {
 }
 
 func (self *Client) Close() (err error) {
-	err = self.conn.Conn.Close()
+	err = self.conn.stopKeepalive(true)
 	if self.udp != nil {
 		self.udp.close()
 	}
@@ -1720,9 +1683,6 @@ func (self *Client) popPacket(i int) (pkt av.Packet, ok bool) {
 }
 
 func (self *Client) readPacket() (av.Packet, error) {
-	if err := self.SendRtpKeepalive(); err != nil {
-		return av.Packet{}, err
-	}
 	if len(self.probed) > 0 {
 		pkt := self.probed[0]
 		self.probed[0] = av.Packet{}
@@ -1768,8 +1728,12 @@ func (self *Client) readOne(timeout time.Duration) (pkt av.Packet, ok bool, size
 		res.Block = self.earlyBlocks[0]
 		self.earlyBlocks[0] = nil
 		self.earlyBlocks = self.earlyBlocks[1:]
-	} else if res, err = self.poll(); err != nil || len(res.Block) == 0 {
-		return
+	} else {
+		// During playback OPTIONS replies share the media stream. Consume
+		// them without applying handshake side effects (e.g. redirects).
+		if res, err = self.pollRaw(); err != nil || len(res.Block) == 0 {
+			return
+		}
 	}
 	size = len(res.Block)
 	pkt, ok, err = self.handleBlock(res.Block)

@@ -2,11 +2,15 @@ package rtsp
 
 import (
 	"net"
+	"sync"
 	"time"
 )
 
 type connWithTimeout struct {
-	Timeout   time.Duration
+	Timeout   time.Duration // reader only
+	wmu       sync.Mutex
+	cseq      uint
+	keepalive keepaliveState
 	readLimit time.Time
 	net.Conn
 }
@@ -22,9 +26,12 @@ func (self *connWithTimeout) Read(p []byte) (n int, err error) {
 	return self.Conn.Read(p)
 }
 
-func (self *connWithTimeout) Write(p []byte) (n int, err error) {
-	if self.Timeout > 0 {
-		self.Conn.SetWriteDeadline(time.Now().Add(self.Timeout))
+func (self *connWithTimeout) write(p []byte, timeout time.Duration) (n int, err error) {
+	if timeout > 0 {
+		if err := self.Conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+			return 0, err
+		}
+		defer self.Conn.SetWriteDeadline(time.Time{})
 	}
 	return self.Conn.Write(p)
 }

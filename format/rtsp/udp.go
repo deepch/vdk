@@ -275,7 +275,7 @@ func (self *Stream) validRTP(p []byte) bool {
 // are normal here: the connection is idle between keep-alives.
 func (self *Client) drainRTSP() {
 	for {
-		_, err := self.poll()
+		_, err := self.pollRaw()
 		if err == nil {
 			continue
 		}
@@ -283,6 +283,7 @@ func (self *Client) drainRTSP() {
 		if errors.As(err, &ne) && ne.Timeout() {
 			continue
 		}
+		self.conn.stopKeepalive(false)
 		self.udp.fail(fmt.Errorf("rtsp: connection: %w", err))
 		return
 	}
