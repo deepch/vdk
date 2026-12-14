@@ -2,9 +2,11 @@ package rtsp
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"net"
 	"net/textproto"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -45,7 +47,11 @@ func TestPlayResponse(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), "PLAY") || !strings.Contains(err.Error(), "455") || c.stage != stageSetupDone {
 					t.Fatalf("expected PLAY 455 at setup stage, got %v at stage %d", err, c.stage)
 				}
-				return
+				if !tc.udp {
+					return
+				}
+				// Retry on the same sockets without reading the rejected media.
+				_, err = c.Streams()
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -104,14 +110,48 @@ func servePlayResponse(conn net.Conn, status int) {
 					conn.Write(append([]byte{'$', 0, 0, 13}, p...))
 				}
 			}
-			send(1)
-			send(2)
+			if status == 455 {
+				send(99)
+			} else {
+				send(1)
+				send(2)
+			}
 			fmt.Fprintf(conn, "RTSP/1.0 %d Final\r\nCSeq: %s\r\n\r\n", status, seq)
 			if status == 200 {
 				send(3)
+				return
 			}
-			return
+			status = 200
+			continue
 		}
 		fmt.Fprintf(conn, "RTSP/1.0 200 OK\r\nCSeq: %s\r\n%sContent-Length: %d\r\n\r\n%s", seq, extra, len(body), body)
+	}
+}
+
+func TestPlayProvisionalDeadline(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	conn := &connWithTimeout{Conn: client}
+	c := &Client{conn: conn, brconn: bufio.NewReader(conn), RtspTimeout: 100 * time.Millisecond}
+	go func() {
+		r := textproto.NewReader(bufio.NewReader(server))
+		if _, err := r.ReadLine(); err != nil {
+			return
+		}
+		h, err := r.ReadMIMEHeader()
+		if err != nil {
+			return
+		}
+		for i := 0; i < 30; i++ {
+			if _, err := fmt.Fprintf(server, "RTSP/1.0 100 Continue\r\nCSeq: %s\r\n\r\n", h.Get("CSeq")); err != nil {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		fmt.Fprintf(server, "RTSP/1.0 200 OK\r\nCSeq: %s\r\n\r\n", h.Get("CSeq"))
+	}()
+	if err := c.Play(); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected PLAY timeout despite 1xx, got %v", err)
 	}
 }

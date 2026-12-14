@@ -26,13 +26,15 @@ type udpPacket struct {
 // udpTransport owns the RTP/RTCP sockets of every stream. It is shared by
 // the copies HandleCodecDataChange makes of a Client.
 type udpTransport struct {
-	server  net.IP // packets from other hosts are dropped
-	packets chan udpPacket
-	errc    chan error // the RTSP connection failed
-	done    chan struct{}
-	once    sync.Once
-	wg      sync.WaitGroup
-	conns   []*net.UDPConn
+	server     net.IP // packets from other hosts are dropped
+	packets    chan udpPacket
+	errc       chan error // control or RTP reader failed
+	done       chan struct{}
+	once       sync.Once
+	wg         sync.WaitGroup
+	conns      []*net.UDPConn
+	rtpReaders []*net.UDPConn
+	retryPlay  bool
 
 	mu   sync.Mutex
 	rtcp map[int]rtcpPeer // stream index → where its RTCP goes
@@ -93,6 +95,7 @@ func (t *udpTransport) start(i int, rtp, rtcp *net.UDPConn, serverRTP, serverRTC
 		t.rtcp[i] = rtcpPeer{conn: rtcp, addr: &net.UDPAddr{IP: t.server, Port: serverRTCP}}
 		t.mu.Unlock()
 	}
+	t.rtpReaders = append(t.rtpReaders, rtp)
 	t.wg.Add(2)
 	go t.read(i, rtp, true)
 	go t.read(i, rtcp, false)
@@ -103,7 +106,26 @@ func (t *udpTransport) read(i int, c *net.UDPConn, isRTP bool) {
 	buf := make([]byte, 65536)
 	for {
 		n, from, err := c.ReadFromUDP(buf)
+		if ne, ok := err.(net.Error); isRTP && ok && ne.Timeout() {
+			// The retry interrupted this reader. Drain the socket before
+			// placing a boundary in the same FIFO as the previous media.
+			if err := discardRTP(c, buf); err != nil {
+				t.fail(err)
+				c.Close()
+				return
+			}
+			select {
+			case t.packets <- udpPacket{stream: -1}:
+			case <-t.done:
+				return
+			}
+			continue
+		}
 		if err != nil {
+			if isRTP {
+				t.fail(err)
+				c.Close()
+			}
 			return // closed
 		}
 		if !isRTP || !from.IP.Equal(t.server) {
@@ -115,6 +137,49 @@ func (t *udpTransport) read(i int, c *net.UDPConn, isRTP bool) {
 			return
 		}
 	}
+}
+
+// A short idle read marks an empty socket. Fail a retry if the rejected
+// stream keeps sending, rather than forwarding stale media or waiting forever.
+func discardRTP(c *net.UDPConn, buf []byte) error {
+	defer c.SetReadDeadline(time.Time{})
+	for i := 0; i < 4096; i++ {
+		if err := c.SetReadDeadline(time.Now().Add(time.Millisecond)); err != nil {
+			return err
+		}
+		if _, _, err := c.ReadFromUDP(buf); err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				return nil
+			}
+			return err
+		}
+	}
+	return fmt.Errorf("RTP still arriving after rejected PLAY")
+}
+
+// discardBeforePlay drains queued packets and synchronizes with each RTP
+// reader before retrying PLAY. A channel-only drain can miss a datagram
+// still in the socket or a reader blocked on a full queue.
+func (t *udpTransport) discardBeforePlay() error {
+	deadline := time.Now()
+	for _, c := range t.rtpReaders {
+		if err := c.SetReadDeadline(deadline); err != nil {
+			return err
+		}
+	}
+	for pending := len(t.rtpReaders); pending > 0; {
+		select {
+		case p := <-t.packets:
+			if p.stream < 0 {
+				pending--
+			}
+		case err := <-t.errc:
+			return err
+		case <-t.done:
+			return net.ErrClosed
+		}
+	}
+	return nil
 }
 
 // writeRTCP sends an RTCP packet of stream i to the server's RTCP port.

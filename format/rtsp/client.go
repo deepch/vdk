@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/textproto"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -1390,11 +1391,19 @@ func (self *Client) Play() (err error) {
 	if self.udp != nil && self.stage >= stageWaitCodecData {
 		return fmt.Errorf("rtsp: PLAY already active over UDP")
 	}
+	if self.udp != nil && self.udp.retryPlay {
+		if err := self.udp.discardBeforePlay(); err != nil {
+			return fmt.Errorf("rtsp: PLAY: %w", err)
+		}
+	}
 	seq, err := self.writeRequest(req)
 	if err != nil {
 		return err
 	}
 	if err = self.waitPlay(seq); err != nil {
+		if self.udp != nil {
+			self.udp.retryPlay = true
+		}
 		return err
 	}
 	if self.udp != nil {
@@ -1414,7 +1423,18 @@ func (self *Client) Play() (err error) {
 func (self *Client) waitPlay(seq uint) error {
 	const maxEarlyRTP = 1024
 	var early [][]byte
+	// Provisional responses and early media must not renew the timeout.
+	if self.RtspTimeout > 0 {
+		self.conn.readDeadline = time.Now().Add(self.RtspTimeout)
+		defer func() {
+			self.conn.readDeadline = time.Time{}
+			self.conn.SetReadDeadline(time.Time{})
+		}()
+	}
 	for {
+		if d := self.conn.readDeadline; !d.IsZero() && !time.Now().Before(d) {
+			return fmt.Errorf("rtsp: PLAY: %w", os.ErrDeadlineExceeded)
+		}
 		res, err := self.pollRaw()
 		if err != nil {
 			return fmt.Errorf("rtsp: PLAY: %w", err)
