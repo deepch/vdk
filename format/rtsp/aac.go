@@ -5,9 +5,21 @@ import (
 	"fmt"
 )
 
-// handleAACPayload accepts complete RFC 3640 AAC-hbr access units.
+// RFC 3640 AAC-hbr repeats the full AU size and index on each fragment.
+// Keep at most one AU per stream, bounded by the 13-bit size field.
+type aacFragmentState struct {
+	ts, ssrc     uint32
+	next, header uint16
+	data         []byte
+}
+
+// handleAACPayload accepts complete or fragmented AAC-hbr access units.
 // Assume the usual 13/3/3 layout when SDP omits the header widths.
-func (s *Stream) handleAACPayload(ts uint32, payload []byte) error {
+func (s *Stream) handleAACPayload(ts uint32, seq uint16, ssrc uint32, marker bool, payload []byte) error {
+	// Only a valid unfinished fragment carries state into the next packet.
+	partial := s.aacPartial
+	s.aacPartial = aacFragmentState{}
+
 	if (s.Sdp.SizeLength != 0 && s.Sdp.SizeLength != 13) || (s.Sdp.IndexLength != 0 && s.Sdp.IndexLength != 3) {
 		return fmt.Errorf("rtp: unsupported AAC AU header widths %d/%d", s.Sdp.SizeLength, s.Sdp.IndexLength)
 	}
@@ -21,7 +33,7 @@ func (s *Stream) handleAACPayload(ts uint32, payload []byte) error {
 	headers, data := payload[2:2+bits/8], payload[2+bits/8:]
 
 	// Validate the entire packet before queueing anything, even when the
-	// caller skips RTP errors. Fragmented AUs are not supported.
+	// caller skips RTP errors.
 	total := 0
 	for i := 0; i < len(headers); i += 2 {
 		size := int(binary.BigEndian.Uint16(headers[i:]) >> 3)
@@ -29,6 +41,29 @@ func (s *Stream) handleAACPayload(ts uint32, payload []byte) error {
 			return fmt.Errorf("rtp: empty AAC AU")
 		}
 		total += size
+	}
+	if len(headers) == 2 && len(data) > 0 && len(data) < total {
+		header := binary.BigEndian.Uint16(headers)
+		if partial.data == nil || partial.ts != ts || partial.ssrc != ssrc {
+			if marker {
+				return nil // Lost the beginning of this AU.
+			}
+			partial = aacFragmentState{ts: ts, ssrc: ssrc, header: header, data: make([]byte, 0, total)}
+		} else if partial.next != seq || partial.header != header {
+			return nil
+		}
+		size := len(partial.data) + len(data)
+		if size > total || marker != (size == total) {
+			return nil
+		}
+		partial.data = append(partial.data, data...)
+		if marker {
+			s.out = append(s.out, frame{data: partial.data, ts: ts})
+		} else {
+			partial.next = seq + 1
+			s.aacPartial = partial
+		}
+		return nil
 	}
 	if total != len(data) {
 		return fmt.Errorf("rtp: AAC AU sizes total %d, payload has %d bytes", total, len(data))
