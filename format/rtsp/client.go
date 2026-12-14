@@ -995,29 +995,10 @@ func (b controlBase) resolve(ref *url.URL) string {
 }
 
 func (self *Client) Describe() (streams []sdp.Media, err error) {
-	var res Response
-
-	for i := 0; i < 2; i++ {
-		req := Request{
-			Method: "DESCRIBE",
-			Uri:    self.requestUri,
-			Header: []string{"Accept: application/sdp"},
-		}
-		if err = self.WriteRequest(req); err != nil {
-			return
-		}
-		if res, err = self.ReadResponse(); err != nil {
-			return
-		}
-		if res.StatusCode == 200 {
-			break
-		}
+	res, err := self.handshake(Request{Method: "DESCRIBE", Header: []string{"Accept: application/sdp"}})
+	if err != nil {
+		return nil, err
 	}
-	if res.ContentLength == 0 {
-		err = fmt.Errorf("rtsp: Describe failed, StatusCode=%d", res.StatusCode)
-		return
-	}
-
 	self.setupBase, err = setupBaseURL(self.requestUri, res.Headers)
 	if err != nil {
 		return
@@ -1050,18 +1031,12 @@ func (self *Client) Describe() (streams []sdp.Media, err error) {
 }
 
 func (self *Client) Options() (err error) {
-	req := Request{
-		Method: "OPTIONS",
-		Uri:    self.requestUri,
-	}
+	req := Request{Method: "OPTIONS"}
 	if self.session != "" {
 		req.Header = append(req.Header, "Session: "+self.session)
 	}
-	if err = self.WriteRequest(req); err != nil {
-		return
-	}
-	if _, err = self.ReadResponse(); err != nil {
-		return
+	if _, err = self.handshake(req); err != nil {
+		return err
 	}
 	self.stage = stageOptionsDone
 	return
