@@ -75,12 +75,12 @@ func TestRedirectDescribe(t *testing.T) {
 	c := redirectDial(t, source)
 	c.Headers = []string{"Cookie: secret", "X-Camera-Key: secret"}
 	c.authHeaders = func(string) []string { return []string{"Authorization: Basic secret"} }
-	c.session = "old"
+	c.conn.session = "old"
 	old := c.conn
 	if _, err := c.Describe(); err != nil {
 		t.Fatal(err)
 	}
-	if c.url.String() != target+"/new" || c.requestUri != target+"/new" || c.session != "" {
+	if c.url.String() != target+"/new" || c.requestUri != target+"/new" || c.conn.session != "" {
 		t.Fatal("stale URL or session")
 	}
 	if _, err := old.Write([]byte("x")); err == nil {
@@ -140,7 +140,7 @@ func TestRedirectInvalid(t *testing.T) {
 		base, _ := redirectServer(t, []string{moved(location)})
 		c := redirectDial(t, base)
 		old := c.conn
-		if err := c.Options(); err == nil || strings.Contains(err.Error(), "secret") || c.conn != old || c.session != "" {
+		if err := c.Options(); err == nil || strings.Contains(err.Error(), "secret") || c.conn != old || c.conn.session != "" {
 			t.Fatalf("unexpected redirect result: %v", err)
 		}
 	}
@@ -182,7 +182,7 @@ func TestRedirectOutsideHandshake(t *testing.T) {
 				t.Fatal("followed redirect after SETUP")
 			}
 		}
-		if c.conn != old || c.session != "" {
+		if c.conn != old || c.conn.session != "" {
 			t.Fatal("unexpected response side effects")
 		}
 	}

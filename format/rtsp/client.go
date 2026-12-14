@@ -17,7 +17,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -72,32 +71,23 @@ type Client struct {
 	setupMap []int
 	channels []channelPair // indexed by SDP stream, immutable after TCP SETUP
 
-	authHeaders func(method string) []string
+	authHeaders func(method string) []string // guarded by conn.authMu
 
 	dialTimeout time.Duration
 	tlsConfig   *tls.Config
 	redirected  bool
 	url         *url.URL
 	conn        *connWithTimeout
-	// wmu serializes writes to conn (requests and WriteRTCP); a pointer
-	// because HandleCodecDataChange copies the Client.
-	wmu *sync.Mutex
-	// bitrate is the session payload window; a pointer for the same
-	// reason as wmu. Nil on a zero Client.
+	// HandleCodecDataChange shares the connection and bitrate window.
 	bitrate     *bitrateWindow
 	brconn      *bufio.Reader
 	earlyBlocks [][]byte
 	requestUri  string
 	setupBase   controlBase
-	cseq        uint
 	streams     []*Stream
 	streamsintf []av.CodecData
 	probed      []av.Packet
 	body        io.Reader
-
-	session        string
-	sessionTimeout time.Duration
-	sessionFrozen  bool
 }
 
 type Request struct {
@@ -169,7 +159,6 @@ func DialTLSTimeout(uri string, timeout time.Duration, config *tls.Config) (self
 		dialTimeout:     timeout,
 		tlsConfig:       config,
 		conn:            connt,
-		wmu:             &sync.Mutex{},
 		bitrate:         newBitrateWindow(),
 		brconn:          bufio.NewReaderSize(connt, 256),
 		url:             URL,
@@ -296,8 +285,8 @@ func (self *Client) SendRtpKeepalive() (err error) {
 				Method: "OPTIONS",
 				Uri:    self.requestUri,
 			}
-			if self.session != "" {
-				req.Header = append(req.Header, "Session: "+self.session)
+			if id := self.sessionID(); id != "" {
+				req.Header = append(req.Header, "Session: "+id)
 			}
 			if err = self.WriteRequest(req); err != nil {
 				return
@@ -313,21 +302,31 @@ func (self *Client) WriteRequest(req Request) error {
 }
 
 func (self *Client) writeRequest(req Request) (seq uint, err error) {
-	if self.wmu != nil {
-		self.wmu.Lock()
-		defer self.wmu.Unlock()
+	c := self.conn
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	if c.stopping.Load() {
+		return 0, net.ErrClosed
 	}
-	self.setTimeout()
-	self.cseq++
-	seq = self.cseq
+	return self.writeRequestLocked(req, false)
+}
 
+func (self *Client) writeRequestLocked(req Request, final bool) (seq uint, err error) {
+	c := self.conn
+	c.cseq++
+	seq = c.cseq
 	buf := &bytes.Buffer{}
 
 	fmt.Fprintf(buf, "%s %s RTSP/1.0\r\n", req.Method, req.Uri)
-	fmt.Fprintf(buf, "CSeq: %d\r\n", self.cseq)
+	fmt.Fprintf(buf, "CSeq: %d\r\n", seq)
 
-	if self.authHeaders != nil {
-		headers := self.authHeaders(req.Method)
+	// The UDP reader may publish a 401 challenge during shutdown.
+	// Snapshot the function without holding authMu across callbacks or I/O.
+	c.authMu.Lock()
+	auth := self.authHeaders
+	c.authMu.Unlock()
+	if auth != nil {
+		headers := auth(req.Method)
 		for _, s := range headers {
 			io.WriteString(buf, s)
 			io.WriteString(buf, "\r\n")
@@ -349,10 +348,11 @@ func (self *Client) writeRequest(req Request) (seq uint, err error) {
 		fmt.Print("> ", string(bufout))
 	}
 
-	if _, err = self.conn.Write(bufout); err != nil {
-		return
+	if final {
+		_, err = c.Conn.Write(bufout)
+	} else {
+		_, err = c.write(bufout, self.RtspTimeout)
 	}
-
 	return
 }
 
@@ -434,7 +434,7 @@ func (self *Client) parseHeaders(b []byte) (statusCode int, headers textproto.MI
 }
 
 func (self *Client) handleResp(res *Response) (err error) {
-	if !self.sessionFrozen && res.StatusCode >= 200 && res.StatusCode < 300 {
+	if res.StatusCode >= 200 && res.StatusCode < 300 {
 		self.updateSession(res.Headers.Get("Session"))
 	}
 	if res.StatusCode == 401 {
@@ -482,7 +482,7 @@ func (self *Client) handle401(res *Response) (err error) {
 			username = self.url.User.Username()
 			password, _ = self.url.User.Password()
 
-			self.authHeaders = func(method string) []string {
+			auth := func(method string) []string {
 				var headers []string
 				if nonce == "" {
 					headers = []string{
@@ -498,6 +498,9 @@ func (self *Client) handle401(res *Response) (err error) {
 				}
 				return headers
 			}
+			self.conn.authMu.Lock()
+			self.authHeaders = auth
+			self.conn.authMu.Unlock()
 		}
 	}
 
@@ -657,7 +660,7 @@ func (self *Client) readResp(b []byte) (res Response, err error) {
 
 func (self *Client) poll() (res Response, err error) {
 	res, err = self.pollRaw()
-	if err == nil && res.Block == nil {
+	if err == nil && res.Block == nil && !self.conn.stopping.Load() {
 		err = self.handleResp(&res)
 	}
 	return
@@ -826,8 +829,8 @@ func (self *Client) setupStream(si int, uri string) (err error) {
 		}
 		req.Header = append(req.Header, fmt.Sprintf("Transport: RTP/AVP/TCP;unicast;interleaved=%d-%d", pair.rtp, pair.rtcp))
 	}
-	if self.session != "" {
-		req.Header = append(req.Header, "Session: "+self.session)
+	if id := self.sessionID(); id != "" {
+		req.Header = append(req.Header, "Session: "+id)
 	}
 	seq, err := self.writeRequest(req)
 	if err != nil {
@@ -1050,7 +1053,13 @@ func (self *Client) Options() error {
 
 func (self *Client) HandleCodecDataChange() (_newcli *Client, err error) {
 	newcli := &Client{}
+	if self.conn != nil {
+		self.conn.authMu.Lock()
+	}
 	*newcli = *self
+	if self.conn != nil {
+		self.conn.authMu.Unlock()
+	}
 
 	newcli.streams = []*Stream{}
 	for _, stream := range self.streams {
@@ -1554,7 +1563,7 @@ func (self *Client) Play() (err error) {
 		Uri:    self.requestUri,
 	}
 	req.Header = append(req.Header, "Range: npt=0.000-")
-	req.Header = append(req.Header, "Session: "+self.session)
+	req.Header = append(req.Header, "Session: "+self.sessionID())
 	if self.udp != nil && self.stage >= stageWaitCodecData {
 		return fmt.Errorf("rtsp: PLAY already active over UDP")
 	}
@@ -1573,12 +1582,19 @@ func (self *Client) Play() (err error) {
 		}
 		return err
 	}
-	// Freeze negotiated values before the UDP reader can process replies concurrently.
-	self.sessionFrozen = true
+	// Register the reader before Close can begin waiting for it.
+	c := self.conn
+	c.sessionMu.Lock()
+	if c.stopping.Load() {
+		c.sessionMu.Unlock()
+		return net.ErrClosed
+	}
+	c.sessionFrozen = true
 	if self.udp != nil {
 		// The control connection now belongs to the keep-alive reader.
-		go self.drainRTSP()
+		c.readers.Go(self.drainRTSP)
 	}
+	c.sessionMu.Unlock()
 	if self.allCodecDataReady() {
 		self.stage = stageCodecDataDone
 	} else {
@@ -1633,26 +1649,6 @@ func (self *Client) waitPlay(seq uint) error {
 		self.earlyBlocks = append(self.earlyBlocks, early...)
 		return nil
 	}
-}
-
-func (self *Client) Teardown() (err error) {
-	req := Request{
-		Method: "TEARDOWN",
-		Uri:    self.requestUri,
-	}
-	req.Header = append(req.Header, "Session: "+self.session)
-	if err = self.WriteRequest(req); err != nil {
-		return
-	}
-	return
-}
-
-func (self *Client) Close() (err error) {
-	err = self.conn.Conn.Close()
-	if self.udp != nil {
-		self.udp.close()
-	}
-	return
 }
 
 func (self *Client) handleBlock(block []byte) (pkt av.Packet, ok bool, err error) {

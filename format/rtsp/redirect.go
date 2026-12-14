@@ -56,28 +56,25 @@ func (c *Client) followRedirect(res Response, hops int) error {
 		return err
 	}
 
-	if c.wmu != nil {
-		c.wmu.Lock()
-	}
+	// Retire the old transport without sending TEARDOWN to the redirector.
 	old := c.conn
+	c.closeTransport()
+	old.wmu.Lock()
+	defer old.wmu.Unlock()
+	next.conn.cseq = old.cseq
 	if same {
 		next.url.User = c.url.User
 	} else {
 		// Custom headers may carry secrets under arbitrary names.
 		c.Headers = nil
 	}
+	old.authMu.Lock()
 	c.authHeaders = nil
-	c.session = ""
-	c.sessionTimeout = 0
-	c.sessionFrozen = false
+	old.authMu.Unlock()
 	c.rtpKeepaliveTimer = time.Time{}
 	c.conn, c.brconn = next.conn, next.brconn
 	c.url, c.requestUri = next.url, next.requestUri
 	c.tlsConfig = next.tlsConfig
 	c.redirected = true
-	if c.wmu != nil {
-		c.wmu.Unlock()
-	}
-	old.Close()
 	return nil
 }

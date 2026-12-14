@@ -45,12 +45,12 @@ func TestSessionSetup(t *testing.T) {
 
 func TestSessionRejected(t *testing.T) {
 	for _, status := range []int{100, 461, 500} {
-		c := new(Client)
+		c := &Client{conn: &connWithTimeout{}}
 		if err := c.handleResp(&Response{StatusCode: status, Headers: textproto.MIMEHeader{"Session": {"wrong;timeout=1"}}}); err != nil {
 			t.Fatal(err)
 		}
-		if c.session != "" {
-			t.Errorf("status %d set session %q", status, c.session)
+		if c.conn.session != "" {
+			t.Errorf("status %d set session %q", status, c.conn.session)
 		}
 	}
 }
@@ -67,10 +67,10 @@ func TestSessionInterval(t *testing.T) {
 		{"abc;timeout=90", "abc", 45 * time.Second, 25 * time.Second},
 	} {
 		t.Run(tc.header, func(t *testing.T) {
-			c := new(Client)
+			c := &Client{conn: &connWithTimeout{}}
 			c.updateSession(tc.header)
-			if c.session != tc.id || c.keepAliveInterval() != tc.tcp {
-				t.Fatalf("TCP got %q, %v", c.session, c.keepAliveInterval())
+			if c.conn.session != tc.id || c.keepAliveInterval() != tc.tcp {
+				t.Fatalf("TCP got %q, %v", c.conn.session, c.keepAliveInterval())
 			}
 			c.udp = new(udpTransport)
 			if got := c.keepAliveInterval(); got != tc.udp {
@@ -90,16 +90,16 @@ func TestSessionInterval(t *testing.T) {
 
 func TestSessionInvalidTimeout(t *testing.T) {
 	for _, header := range []string{"abc", "abc;timeout", "abc;timeout=", "abc;timeout=0", "abc;timeout=-1", "abc;timeout=1.5", "abc;timeout=5s", "abc;timeout=9223372037", "abc;timeout=18446744073709551616"} {
-		c := new(Client)
+		c := &Client{conn: &connWithTimeout{}}
 		c.updateSession(header)
-		if c.session != "abc" || c.sessionTimeout != 0 {
-			t.Errorf("%q: got %q, %v", header, c.session, c.sessionTimeout)
+		if c.conn.session != "abc" || c.conn.sessionTimeout != 0 {
+			t.Errorf("%q: got %q, %v", header, c.conn.session, c.conn.sessionTimeout)
 		}
 		c.updateSession("abc;timeout=12")
 		c.updateSession(header)
 		c.updateSession("other;timeout=2")
-		if c.session != "abc" || c.sessionTimeout != 12*time.Second {
-			t.Errorf("%q changed negotiated session to %q, %v", header, c.session, c.sessionTimeout)
+		if c.conn.session != "abc" || c.conn.sessionTimeout != 12*time.Second {
+			t.Errorf("%q changed negotiated session to %q, %v", header, c.conn.session, c.conn.sessionTimeout)
 		}
 	}
 }
@@ -122,8 +122,8 @@ func TestSessionSetupAcceptance(t *testing.T) {
 			c, in, _ := channelClient()
 			in.WriteString(tc.responses)
 			err := c.Setup([]int{0})
-			if (err != nil) != tc.wantErr || c.session != tc.id || c.sessionTimeout != tc.timeout {
-				t.Fatalf("SETUP returned %v, session %q, timeout %v", err, c.session, c.sessionTimeout)
+			if (err != nil) != tc.wantErr || c.conn.session != tc.id || c.conn.sessionTimeout != tc.timeout {
+				t.Fatalf("SETUP returned %v, session %q, timeout %v", err, c.conn.session, c.conn.sessionTimeout)
 			}
 		})
 	}
@@ -133,7 +133,7 @@ func TestSessionRejectedSecondTransport(t *testing.T) {
 	c, in, _ := channelClient()
 	in.WriteString("RTSP/1.0 200 OK\r\nCSeq: 1\r\nSession: live;timeout=12\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\n\r\n" +
 		"RTSP/1.0 200 OK\r\nCSeq: 2\r\nSession: live;timeout=2\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\n\r\n")
-	if err := c.Setup([]int{0, 1}); err == nil || c.session != "live" || c.sessionTimeout != 12*time.Second {
-		t.Fatalf("SETUP returned %v, session %q, timeout %v", err, c.session, c.sessionTimeout)
+	if err := c.Setup([]int{0, 1}); err == nil || c.conn.session != "live" || c.conn.sessionTimeout != 12*time.Second {
+		t.Fatalf("SETUP returned %v, session %q, timeout %v", err, c.conn.session, c.conn.sessionTimeout)
 	}
 }
