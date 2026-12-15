@@ -49,7 +49,7 @@ func TestProbeReplay(t *testing.T) {
 			}
 			for i, data := range [][]byte{audio, avcc(idrSlice1), avcc(pSlice)} {
 				p, err := c.ReadPacket()
-				if err != nil || !bytes.Equal(p.Data, data) || p.Idx != []int8{1, 0, 0}[i] || p.IsKeyFrame != (i == 1) || p.Time != []time.Duration{0, 0, 40 * time.Millisecond}[i] {
+				if err != nil || p.Duration != []time.Duration{500 * time.Microsecond, 0, 0}[i] || !bytes.Equal(p.Data, data) || p.Idx != []int8{1, 0, 0}[i] || p.IsKeyFrame != (i == 1) || p.Time != []time.Duration{0, 0, 40 * time.Millisecond}[i] {
 					t.Fatalf("packet %d = %+v, %v", i, p, err)
 				}
 			}

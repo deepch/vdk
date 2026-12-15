@@ -3,6 +3,7 @@ package rtsp
 import (
 	"encoding/binary"
 	"fmt"
+	"time"
 )
 
 // RFC 3640 AAC-hbr repeats the full AU size and index on each fragment.
@@ -11,11 +12,12 @@ type aacFragmentState struct {
 	ts, ssrc     uint32
 	next, header uint16
 	data         []byte
+	duration     time.Duration
 }
 
 // handleAACPayload accepts complete or fragmented AAC-hbr access units.
 // Assume the usual 13/3/3 layout when SDP omits the header widths.
-func (s *Stream) handleAACPayload(ts uint32, seq uint16, ssrc uint32, marker bool, payload []byte) error {
+func (s *Stream) handleAACPayload(ts uint32, seq uint16, ssrc uint32, marker bool, payload []byte, duration time.Duration) error {
 	// Only a valid unfinished fragment carries state into the next packet.
 	partial := s.aacPartial
 	s.aacPartial = aacFragmentState{}
@@ -48,9 +50,12 @@ func (s *Stream) handleAACPayload(ts uint32, seq uint16, ssrc uint32, marker boo
 			if marker {
 				return nil // Lost the beginning of this AU.
 			}
-			partial = aacFragmentState{ts: ts, ssrc: ssrc, header: header, data: make([]byte, 0, total)}
+			partial = aacFragmentState{ts: ts, ssrc: ssrc, header: header, duration: duration, data: make([]byte, 0, total)}
 		} else if partial.next != seq || partial.header != header {
 			return nil
+		}
+		if duration != partial.duration {
+			partial.duration = 0
 		}
 		size := len(partial.data) + len(data)
 		if size > total || marker != (size == total) {
@@ -58,7 +63,7 @@ func (s *Stream) handleAACPayload(ts uint32, seq uint16, ssrc uint32, marker boo
 		}
 		partial.data = append(partial.data, data...)
 		if marker {
-			s.out = append(s.out, frame{data: partial.data, ts: ts})
+			s.out = append(s.out, frame{data: partial.data, ts: ts, duration: partial.duration})
 		} else {
 			partial.next = seq + 1
 			s.aacPartial = partial
@@ -77,7 +82,7 @@ func (s *Stream) handleAACPayload(ts uint32, seq uint16, ssrc uint32, marker boo
 			ts += (1 + uint32(h&7)) * 1024
 		}
 		size := int(h >> 3)
-		s.out = append(s.out, frame{data: append([]byte(nil), data[:size]...), ts: ts})
+		s.out = append(s.out, frame{data: append([]byte(nil), data[:size]...), ts: ts, duration: duration})
 		data = data[size:]
 	}
 	return nil

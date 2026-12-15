@@ -29,8 +29,15 @@ func (self OpusCodecData) ChannelLayout() av.ChannelLayout {
 // size from the configuration, frame count from the code. Empty or
 // malformed packets count as 20 ms.
 func (self OpusCodecData) PacketDuration(data []byte) (time.Duration, error) {
+	if d := opusTOCDuration(data); d != 0 {
+		return d, nil
+	}
+	return 20 * time.Millisecond, nil
+}
+
+func opusTOCDuration(data []byte) time.Duration {
 	if len(data) == 0 {
-		return 20 * time.Millisecond, nil
+		return 0
 	}
 	config := data[0] >> 3
 	var frame time.Duration
@@ -48,14 +55,14 @@ func (self OpusCodecData) PacketDuration(data []byte) (time.Duration, error) {
 		frames = 2
 	case 3:
 		if len(data) < 2 {
-			return 20 * time.Millisecond, nil
+			return 0
 		}
 		frames = int(data[1] & 0x3f)
 	}
 	if d := frame * time.Duration(frames); d > 0 && d <= 120*time.Millisecond {
-		return d, nil
+		return d
 	}
-	return 20 * time.Millisecond, nil
+	return 0
 }
 
 func (self OpusCodecData) SampleFormat() av.SampleFormat {

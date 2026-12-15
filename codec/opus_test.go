@@ -28,3 +28,27 @@ func TestOpusPacketDuration(t *testing.T) {
 		}
 	}
 }
+
+func TestStrictOpusPacketDuration(t *testing.T) {
+	ms := time.Millisecond
+	for _, tt := range []struct {
+		p    []byte
+		want time.Duration
+	}{
+		{[]byte{28 << 3}, 2500 * time.Microsecond},
+		{[]byte{1, 1, 2}, 20 * ms},
+		{[]byte{2, 1, 2, 3, 4}, 20 * ms},
+		{[]byte{3, 0x83, 1, 1, 1, 2, 3}, 30 * ms},
+		{[]byte{3, 0x42, 1, 1, 2, 0}, 20 * ms},
+		{append([]byte{3, 0x41, 255, 0}, make([]byte, 254)...), 10 * ms},
+		{append([]byte{2, 252, 0}, make([]byte, 252)...), 20 * ms},
+		{[]byte{28<<3 | 3, 48}, 120 * ms},
+		{nil, 0}, {[]byte{1, 0}, 0}, {[]byte{2}, 0}, {[]byte{2, 252}, 0}, {[]byte{2, 4, 0}, 0},
+		{[]byte{3}, 0}, {[]byte{3, 0}, 0}, {[]byte{3, 13}, 0}, {[]byte{3, 0x82}, 0},
+		{[]byte{3, 0x41, 2, 0}, 0}, {[]byte{3, 0x41, 255}, 0}, {make([]byte, 1277), 0},
+	} {
+		if got := OpusPacketDuration(tt.p); got != tt.want {
+			t.Errorf("TOC %x (%d bytes): got %v want %v", tt.p[:min(4, len(tt.p))], len(tt.p), got, tt.want)
+		}
+	}
+}

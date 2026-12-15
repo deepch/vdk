@@ -985,7 +985,7 @@ func (self *Client) Describe() (streams []sdp.Media, err error) {
 		fmt.Println("<", body)
 	}
 
-	_, medias, control := sdp.ParseWithControl(body)
+	_, medias, control, ticks := sdp.ParseWithDurations(body)
 	aggregate := self.requestUri
 	if control != "" {
 		// Only media controls use the legacy directory fallback.
@@ -1000,10 +1000,13 @@ func (self *Client) Describe() (streams []sdp.Media, err error) {
 	self.conn.sessionMu.Unlock()
 
 	self.streams = []*Stream{}
-	for _, media := range medias {
+	for i, media := range medias {
 		stream := &Stream{Sdp: media, client: self, ssrc: new(atomic.Uint64)}
 		if err = stream.makeCodecData(); err != nil && DebugRtsp {
 			fmt.Println("rtsp: makeCodecData error", err)
+		}
+		if media.Type == av.AAC && err == nil {
+			stream.aacDuration = aacDuration(media, ticks[i])
 		}
 		if media.Type == av.AAC && err != nil {
 			stream.aacConfigErr = err
@@ -1536,11 +1539,11 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 	case av.AAC:
 		seq := binary.BigEndian.Uint16(packet[2:4])
 		ssrc := binary.BigEndian.Uint32(packet[8:12])
-		return self.handleAACPayload(timestamp, seq, ssrc, packet[1]&0x80 != 0, payload)
+		return self.handleAACPayload(timestamp, seq, ssrc, packet[1]&0x80 != 0, payload, self.audioDuration(packet[1]&127, payload))
 
 	default:
 		if len(payload) != 0 {
-			self.out = append(self.out, frame{data: append([]byte(nil), payload...), ts: timestamp})
+			self.out = append(self.out, frame{data: append([]byte(nil), payload...), ts: timestamp, duration: self.audioDuration(packet[1]&127, payload)})
 		}
 	}
 
@@ -1703,6 +1706,7 @@ func (self *Client) popPacket(i int) (pkt av.Packet, ok bool) {
 		IsKeyFrame: f.key,
 		Idx:        int8(self.setupMap[i]),
 		Time:       stream.time(f.ts),
+		Duration:   f.duration,
 	}
 	if self.DebugRtp {
 		fmt.Println("rtp: pktout", pkt.Idx, pkt.Time, len(pkt.Data))

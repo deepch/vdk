@@ -137,7 +137,7 @@ func TestReconnectAudio(t *testing.T) {
 	defer r.Close()
 	for i := 1; i <= 2; i++ {
 		p, err := r.ReadPacket()
-		if err != nil || p.Data[0] != byte(i) || i == 2 && p.Time <= 0 {
+		if err != nil || p.Duration != 125*time.Microsecond || p.Data[0] != byte(i) || i == 2 && p.Time <= 0 {
 			t.Fatal(p, err)
 		}
 	}
