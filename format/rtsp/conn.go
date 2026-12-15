@@ -26,7 +26,7 @@ type connWithTimeout struct {
 
 	authMu                  sync.Mutex
 	auth                    *clientAuth
-	wmu                     sync.Mutex // serializes RTSP requests and interleaved RTCP
+	wmu                     writerLock // serializes RTSP requests and interleaved RTCP
 	cseq                    uint
 	stopping                atomic.Bool
 	teardownOnce, closeOnce sync.Once
@@ -80,10 +80,8 @@ func (self *connWithTimeout) Read(p []byte) (n int, err error) {
 
 // write runs under wmu. Recheck after setting the normal deadline so a
 // concurrent shutdown cannot leave an unbounded write in progress.
-func (c *connWithTimeout) write(p []byte, timeout time.Duration) (int, error) {
-	if timeout > 0 {
-		c.Conn.SetWriteDeadline(time.Now().Add(timeout))
-	}
+func (c *connWithTimeout) write(p []byte, deadline time.Time) (int, error) {
+	c.Conn.SetWriteDeadline(deadline)
 	if c.stopping.Load() {
 		return 0, net.ErrClosed
 	}
@@ -91,4 +89,57 @@ func (c *connWithTimeout) write(p []byte, timeout time.Duration) (int, error) {
 		return 0, c.ctx.Err()
 	}
 	return c.Conn.Write(p)
+}
+
+// Keep control defaults separate from the media reader's idle timeout.
+func operationTimeout(timeout time.Duration) time.Duration {
+	if timeout <= 0 {
+		return 10 * time.Second
+	}
+	return timeout
+}
+
+func operationDeadline(timeout time.Duration) time.Time {
+	return time.Now().Add(operationTimeout(timeout))
+}
+
+// Only the synchronous reader may install a socket read limit. Once playback
+// owns the socket, command timers belong to the response consumer.
+func (c *connWithTimeout) limitReads(deadline time.Time) func() {
+	c.readLimit = deadline
+	return func() {
+		c.readLimit = time.Time{}
+		c.SetReadDeadline(time.Time{})
+	}
+}
+
+// A command can queue behind a keepalive or a blocked interleaved RTCP
+// write. Bound that wait without interrupting the current writer.
+type writerLock struct {
+	once sync.Once
+	held chan struct{}
+}
+
+func (m *writerLock) init() { m.held = make(chan struct{}, 1) }
+func (m *writerLock) Lock() {
+	m.once.Do(m.init)
+	m.held <- struct{}{}
+}
+func (m *writerLock) Unlock() { <-m.held }
+
+func (m *writerLock) lockUntil(deadline time.Time) bool {
+	m.once.Do(m.init)
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
+	case m.held <- struct{}{}:
+		// The writer and timer may both be ready after the deadline.
+		if !time.Now().Before(deadline) {
+			m.Unlock()
+			return false
+		}
+		return true
+	case <-timer.C:
+		return false
+	}
 }

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -160,15 +161,21 @@ func discardRTP(c *net.UDPConn, buf []byte) error {
 // discardBeforePlay drains queued packets and synchronizes with each RTP
 // reader before retrying PLAY. A channel-only drain can miss a datagram
 // still in the socket or a reader blocked on a full queue.
-func (t *udpTransport) discardBeforePlay() error {
-	deadline := time.Now()
+func (t *udpTransport) discardBeforePlay(deadline time.Time) error {
+	now := time.Now()
 	for _, c := range t.rtpReaders {
-		if err := c.SetReadDeadline(deadline); err != nil {
+		if err := c.SetReadDeadline(now); err != nil {
 			return err
 		}
 	}
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
 	for pending := len(t.rtpReaders); pending > 0; {
 		select {
+		case <-timer.C:
+			// A late boundary marker must never be treated as media on a later PLAY.
+			t.close()
+			return os.ErrDeadlineExceeded
 		case p := <-t.packets:
 			if p.stream < 0 {
 				pending--

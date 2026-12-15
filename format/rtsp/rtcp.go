@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"time"
 
 	"github.com/pion/rtcp"
 )
@@ -43,7 +44,11 @@ func (self *Client) WriteRTCP(idx int8, data []byte) error {
 	frame = append(frame, data...)
 	self.conn.wmu.Lock()
 	defer self.conn.wmu.Unlock()
-	_, err := self.conn.write(frame, self.RtspTimeout)
+	var deadline time.Time
+	if self.RtspTimeout > 0 {
+		deadline = time.Now().Add(self.RtspTimeout)
+	}
+	_, err := self.conn.write(frame, deadline)
 	return err
 }
 

@@ -62,7 +62,7 @@ func (self *Client) teardown(closing bool) error {
 			Method: "TEARDOWN",
 			Uri:    self.requestUri,
 			Header: []string{"Session: " + id},
-		}, 0, finalRequest)
+		}, c.shutdownDeadline, finalRequest)
 	})
 	return c.teardownErr
 }
@@ -74,14 +74,14 @@ func (self *Client) Close() error {
 		return nil
 	}
 	self.teardown(true)
-	err := self.closeTransport()
+	err := self.closeTransport(time.Time{})
 	self.conn.readers.Wait()
 	return err
 }
 
 // closeTransport also releases replaced connections without ending the
 // session or waiting on a reader that may itself be handling a redirect.
-func (self *Client) closeTransport() error {
+func (self *Client) closeTransport(limit time.Time) error {
 	c := self.conn
 	c.closeOnce.Do(func() {
 		c.stopping.Store(true)
@@ -90,6 +90,9 @@ func (self *Client) closeTransport() error {
 			deadline := c.shutdownDeadline
 			if deadline.IsZero() {
 				deadline = time.Now().Add(shutdownTimeout)
+			}
+			if !limit.IsZero() && limit.Before(deadline) {
+				deadline = limit
 			}
 			timer := time.AfterFunc(time.Until(deadline), func() { tc.NetConn().Close() })
 			defer timer.Stop()

@@ -104,6 +104,7 @@ func TestPlayRefreshDuringBlockedOptions(t *testing.T) {
 		t.Run(fmt.Sprintf("udp=%t", udp), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				c, b, r := keepalivePipe(t, udp, 0)
+				c.RtspTimeout = time.Minute // Let the second PLAY span a full keepalive interval.
 				b.SetDeadline(time.Now().Add(time.Minute))
 				if err := playWithSession(t, c, b, r, 1, playReply(1, 200, "camera;timeout=60")); err != nil {
 					t.Fatal(err)

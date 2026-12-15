@@ -4,7 +4,9 @@ import (
 	"errors"
 	"net"
 	"net/url"
+	"os"
 	"strings"
+	"time"
 )
 
 func defaultRTSPPort(u *url.URL) {
@@ -19,7 +21,7 @@ func defaultRTSPPort(u *url.URL) {
 
 // followRedirect replaces only the control connection before SETUP.
 // The caller rebuilds its request so no stale URI or Session is replayed.
-func (c *Client) followRedirect(res Response, hops int) error {
+func (c *Client) followRedirect(res Response, hops int, deadline time.Time) error {
 	if c.stage >= stageDescribeDone || c.url == nil {
 		return errors.New("rtsp: unexpected redirect")
 	}
@@ -50,15 +52,24 @@ func (c *Client) followRedirect(res Response, hops int) error {
 		cfg.GetClientCertificate = nil
 		cfg.ClientSessionCache = nil
 	}
-	next, err := dialContext(c.conn.ctx, u.String(), c.dialTimeout, cfg)
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return os.ErrDeadlineExceeded
+	}
+	next, err := dialContext(c.conn.ctx, u.String(), min(remaining, operationTimeout(c.dialTimeout)), cfg)
 	if err != nil {
 		return err
 	}
 
 	// Retire the old transport without sending TEARDOWN to the redirector.
 	old := c.conn
-	c.closeTransport()
-	old.wmu.Lock()
+	c.closeTransport(deadline)
+	// Until the swap succeeds, we own both the replacement socket and its
+	// context watcher. Retire them on timeout without starting a new budget.
+	if !old.wmu.lockUntil(deadline) {
+		next.closeTransport(deadline)
+		return os.ErrDeadlineExceeded
+	}
 	defer old.wmu.Unlock()
 	next.conn.cseq = old.cseq
 	if same {
