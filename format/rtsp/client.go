@@ -1336,6 +1336,39 @@ func (self *Stream) handleH264Payload(timestamp uint32, packet []byte) (err erro
 	return
 }
 
+// rtpPayload bounds the media bytes once for both bitrate and depacketization.
+// The extension length counts 32-bit words after its four-byte header.
+func rtpPayload(packet []byte) ([]byte, error) {
+	if len(packet) < 12 {
+		return nil, fmt.Errorf("rtp: packet too short")
+	}
+	start, end := 12+4*int(packet[0]&0x0f), len(packet)
+	if start > end {
+		return nil, fmt.Errorf("rtp: truncated CSRC list")
+	}
+	if packet[0]&0x10 != 0 {
+		if end-start < 4 {
+			return nil, fmt.Errorf("rtp: truncated extension header")
+		}
+		words := binary.BigEndian.Uint16(packet[start+2:])
+		start += 4 + 4*int(words)
+		if start > end {
+			return nil, fmt.Errorf("rtp: truncated extension data")
+		}
+	}
+	if packet[0]&0x20 != 0 {
+		if start == end {
+			return nil, fmt.Errorf("rtp: missing padding")
+		}
+		n := int(packet[end-1])
+		if n == 0 || n > end-start {
+			return nil, fmt.Errorf("rtp: invalid padding length %d", n)
+		}
+		end -= n
+	}
+	return packet[start:end:end], nil
+}
+
 func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 	if self.isCodecDataChange() {
 		err = ErrCodecDataChange
@@ -1351,73 +1384,24 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 		fmt.Print(hex.Dump(packet[:dumpsize]))
 	}
 
-	/*
-		0                   1                   2                   3
-		0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-		+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-		|V=2|P|X|  CC   |M|     PT      |       sequence number         |
-		+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-		|                           timestamp                           |
-		+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-		|           synchronization source (SSRC) identifier            |
-		+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+
-		|            contributing source (CSRC) identifiers             |
-		|                             ....                              |
-		+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-	*/
-	if len(packet) < 12 {
+	payload, err := rtpPayload(packet)
+	if err != nil {
 		self.aacPartial = aacFragmentState{}
-		err = fmt.Errorf("rtp: packet too short")
-		return
+		self.fuStarted = false
+		self.fuBuffer = nil
+		return err
 	}
-
 	timestamp := binary.BigEndian.Uint32(packet[4:8])
 	if self.ssrc != nil {
 		self.ssrc.Store(1<<32 | uint64(binary.BigEndian.Uint32(packet[8:12])))
 	}
-
-	/*
-		Test offset
-	*/
-	Padding := (packet[0]>>5)&1 == 1
-	Extension := (packet[0]>>4)&1 == 1
-	CSRCCnt := int(packet[0] & 0x0f)
-
-	RTPHeaderSize := 12
-
-	payloadOffset := RTPHeaderSize
-	end := len(packet)
-	if end-payloadOffset >= 4*CSRCCnt {
-		payloadOffset += 4 * CSRCCnt
+	// Padding-only RTP carries no media. Without padding, preserve codec
+	// validation of empty input (for example, missing AAC AU headers).
+	if len(payload) == 0 && packet[0]&0x20 != 0 {
+		return nil
 	}
-
-	if Extension && end-payloadOffset >= 4 {
-		extLen := 4 * int(binary.BigEndian.Uint16(packet[payloadOffset+2:]))
-		payloadOffset += 4
-		if end-payloadOffset >= extLen {
-			payloadOffset += extLen
-		}
-	}
-
-	if Padding && end-payloadOffset > 0 {
-		paddingLen := int(packet[end-1])
-		if end-payloadOffset >= paddingLen {
-			end -= paddingLen
-		}
-	}
-
-	if payloadOffset > len(packet) {
-		err = fmt.Errorf("rtp: packet too short")
-		return
-	}
-	// The length is known here, so the byte counts even when the codec
-	// parse below returns an error. ErrCodecDataChange and a short
-	// header returned above and are not counted.
-	if self.client != nil {
-		self.client.countPayload(end - payloadOffset)
-	}
-
-	payload := packet[payloadOffset:]
+	// Count valid RTP payload even if the codec rejects it.
+	self.client.countPayload(len(payload))
 
 	/*
 		PT 	Encoding Name 	Audio/Video (A/V) 	Clock Rate (Hz) 	Channels 	Reference
@@ -1464,7 +1448,7 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 	//payloadType := packet[1]&0x7f
 
 	if self.mp2t != nil {
-		return self.handleMP2TPayload(payload[:end-payloadOffset])
+		return self.handleMP2TPayload(payload)
 	}
 
 	switch self.Sdp.Type {
@@ -1506,10 +1490,12 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 	case av.AAC:
 		seq := binary.BigEndian.Uint16(packet[2:4])
 		ssrc := binary.BigEndian.Uint32(packet[8:12])
-		return self.handleAACPayload(timestamp, seq, ssrc, packet[1]&0x80 != 0, packet[payloadOffset:end])
+		return self.handleAACPayload(timestamp, seq, ssrc, packet[1]&0x80 != 0, payload)
 
 	default:
-		self.out = append(self.out, frame{data: append([]byte(nil), payload...), ts: timestamp})
+		if len(payload) != 0 {
+			self.out = append(self.out, frame{data: append([]byte(nil), payload...), ts: timestamp})
+		}
 	}
 
 	return
