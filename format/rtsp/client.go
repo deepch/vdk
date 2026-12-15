@@ -796,8 +796,7 @@ func (self *Client) setupStream(si int, uri string, retried *bool) (err error) {
 		if res.StatusCode != 401 {
 			break
 		}
-		// Legacy SETUP successes may omit CSeq, but never retry an unbound challenge.
-		if *retried || res.Headers.Get("CSeq") == "" || !self.sameOrigin(uri) || self.handle401(&res) != nil {
+		if *retried || !self.sameOrigin(uri) || self.handle401(&res) != nil {
 			return &StatusError{Method: req.Method, StatusCode: 401}
 		}
 		*retried = true
@@ -823,8 +822,8 @@ func (self *Client) setupStream(si int, uri string, retried *bool) (err error) {
 }
 
 // waitSetup defers response side effects until transport validation.
-// Some devices omit CSeq on SETUP. Accept that legacy response when
-// the single outstanding request cannot be contradicted by a CSeq.
+// Some devices omit CSeq on successful SETUP. Only a matched response
+// may trigger an authentication retry or a transport switch.
 func (self *Client) waitSetup(seq uint) (Response, error) {
 	if p := self.conn.playback.Load(); p != nil {
 		return p.response(seq, self.RtspTimeout)
@@ -847,12 +846,16 @@ func (self *Client) waitSetup(seq uint) (Response, error) {
 		if len(res.Block) > 0 || (res.StatusCode >= 100 && res.StatusCode < 200) {
 			continue
 		}
-		if values := res.Headers.Values("CSeq"); len(values) != 0 {
-			got, err := strconv.ParseUint(values[0], 10, 64)
-			if err != nil || len(values) != 1 {
-				return Response{}, fmt.Errorf("rtsp: SETUP: invalid CSeq")
+		if len(res.Headers.Values("CSeq")) == 0 {
+			if res.StatusCode == 401 || res.StatusCode == 461 {
+				return Response{}, &StatusError{Method: "SETUP", StatusCode: res.StatusCode}
 			}
-			if got != uint64(seq) {
+		} else {
+			got, err := res.cseq()
+			if err != nil {
+				return Response{}, fmt.Errorf("rtsp: SETUP: invalid CSeq: %w", err)
+			}
+			if got != seq {
 				continue
 			}
 		}

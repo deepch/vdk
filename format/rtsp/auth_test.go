@@ -223,3 +223,46 @@ func TestDigestRepeatedNonce(t *testing.T) {
 		t.Fatal(wire)
 	}
 }
+
+func TestSetupRetryCSeq(t *testing.T) {
+	const challenge = "WWW-Authenticate: Digest realm=\"cam\", nonce=\"test\"\r\n"
+	const success = "RTSP/1.0 200 OK\r\nSession: ok\r\n\r\n"
+	for _, order := range [][2]int{{401, 461}, {461, 401}} {
+		first, second := order[0], order[1]
+		for _, tc := range []struct {
+			name, seq string
+			wantSeq   uint
+			wantErr   bool
+		}{
+			{"matched", "CSeq: 3\r\n", 4, false},
+			{"missing", "", 3, true},
+			{"stale", "CSeq: 2\r\n", 3, false},
+			{"duplicate", "CSeq: 3\r\nCSeq: 3\r\n", 3, true},
+		} {
+			t.Run(fmt.Sprintf("%d-%d/%s", first, second, tc.name), func(t *testing.T) {
+				c, rec := authClient(
+					handshakeReply(200, "1", "", handshakeSDP+"a=control:t\r\n"),
+					handshakeReply(first, "2", challenge, ""),
+					fmt.Sprintf("RTSP/1.0 %d Test\r\n%s%s\r\n", second, tc.seq, challenge),
+					success,
+				)
+				defer func() {
+					if c.udp != nil {
+						c.udp.close()
+					}
+				}()
+				if _, err := c.Describe(); err != nil {
+					t.Fatal(err)
+				}
+				err := c.Setup([]int{0})
+				wantUDP := first == 461 || tc.wantSeq == 4
+				if (err != nil) != tc.wantErr || c.conn.cseq != tc.wantSeq || (c.udp != nil) != wantUDP {
+					t.Fatalf("err=%v session=%q UDP=%t requests=%s", err, c.sessionID(), c.udp != nil, rec.requests.String())
+				}
+				if err == nil && c.sessionID() != "ok" {
+					t.Fatal("SETUP without CSeq did not establish the session")
+				}
+			})
+		}
+	}
+}
