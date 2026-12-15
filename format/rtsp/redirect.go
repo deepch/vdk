@@ -67,9 +67,6 @@ func (c *Client) followRedirect(res Response, hops int) error {
 		// Custom headers may carry secrets under arbitrary names.
 		c.Headers = nil
 	}
-	old.authMu.Lock()
-	c.authHeaders = nil
-	old.authMu.Unlock()
 	c.conn, c.brconn = next.conn, next.brconn
 	c.url, c.requestUri = next.url, next.requestUri
 	c.tlsConfig = next.tlsConfig

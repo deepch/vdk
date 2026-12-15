@@ -103,9 +103,6 @@ func (self *Client) handshake(req Request) (Response, error) {
 			if err := self.handle401(&res); err != nil {
 				return Response{}, fmt.Errorf("%w: %w", status, err)
 			}
-			if self.authHeaders == nil {
-				return Response{}, status
-			}
 			if req.Method == "OPTIONS" {
 				return res, nil
 			}

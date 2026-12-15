@@ -147,11 +147,11 @@ func (c *Client) startKeepalive() error {
 	timeout := keepaliveTimeout(c.RtspTimeout)
 	// Snapshot the request configuration before returning from PLAY.
 	writer := &Client{
-		conn:        c.conn,
-		Headers:     append([]string(nil), c.Headers...),
-		DebugRtsp:   c.DebugRtsp,
-		redirected:  c.redirected,
-		authHeaders: c.authHeaders,
+		conn:       c.conn,
+		Headers:    append([]string(nil), c.Headers...),
+		DebugRtsp:  c.DebugRtsp,
+		redirected: c.redirected,
+		requestUri: c.requestUri,
 	}
 	go func() {
 		defer close(done)

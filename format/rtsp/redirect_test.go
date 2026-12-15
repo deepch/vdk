@@ -71,14 +71,20 @@ func moved(location string) string {
 func TestRedirectDescribe(t *testing.T) {
 	const body = "v=0\r\nm=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=control:a\r\n"
 	target, requests := redirectServer(t, []string{fmt.Sprintf("200 OK\r\nContent-Length: %d\r\n\r\n%s", len(body), body), "200 OK\r\nSession: new\r\n\r\n"})
-	source, _ := redirectServer(t, []string{moved(target + "/new")})
+	source, original := redirectServer(t, []string{
+		"401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"cam\", nonce=\"test\", qop=auth\r\n\r\n",
+		moved(target + "/new"),
+	})
 	c := redirectDial(t, source)
 	c.Headers = []string{"Cookie: secret", "X-Camera-Key: secret"}
-	c.authHeaders = func(string) []string { return []string{"Authorization: Basic secret"} }
 	c.conn.session = "old"
 	old := c.conn
 	if _, err := c.Describe(); err != nil {
 		t.Fatal(err)
+	}
+	<-original
+	if req := <-original; !strings.HasPrefix(req.header.Get("Authorization"), "Digest ") {
+		t.Fatal(req)
 	}
 	if c.url.String() != target+"/new" || c.requestUri != target+"/new" || c.conn.session != "" {
 		t.Fatal("stale URL or session")
