@@ -88,7 +88,7 @@ func TestHandshakeMatching(t *testing.T) {
 		t.Fatal(err)
 	}
 	streams, err := c.Describe()
-	if err != nil || len(streams) != 1 || c.conn.session != "right" || c.authHeaders != nil || c.stage != stageDescribeDone {
+	if err != nil || len(streams) != 1 || c.conn.session != "right" || c.conn.auth != nil || c.stage != stageDescribeDone {
 		t.Fatalf("streams=%v err=%v session=%q", streams, err, c.conn.session)
 	}
 }

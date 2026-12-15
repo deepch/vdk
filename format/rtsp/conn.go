@@ -25,6 +25,7 @@ type connWithTimeout struct {
 	sessionFrozen  bool
 
 	authMu                  sync.Mutex
+	auth                    *clientAuth
 	wmu                     sync.Mutex // serializes RTSP requests and interleaved RTCP
 	cseq                    uint
 	stopping                atomic.Bool

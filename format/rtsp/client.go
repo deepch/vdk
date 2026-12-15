@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/tls"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -70,8 +69,6 @@ type Client struct {
 	setupIdx []int
 	setupMap []int
 	channels []channelPair // indexed by SDP stream, immutable after TCP SETUP
-
-	authHeaders func(method string) []string // guarded by conn.authMu
 
 	dialTimeout time.Duration
 	tlsConfig   *tls.Config
@@ -330,25 +327,21 @@ func (self *Client) writeRequestLocked(req Request, timeout time.Duration, kind 
 	fmt.Fprintf(buf, "%s %s RTSP/1.0\r\n", req.Method, req.Uri)
 	fmt.Fprintf(buf, "CSeq: %d\r\n", seq)
 
-	// The UDP reader may publish a 401 challenge during shutdown.
-	// Snapshot the function without holding authMu across callbacks or I/O.
-	c.authMu.Lock()
-	auth := self.authHeaders
-	c.authMu.Unlock()
-	if auth != nil {
-		headers := auth(req.Method)
-		for _, s := range headers {
-			io.WriteString(buf, s)
-			io.WriteString(buf, "\r\n")
+	same := self.sameOrigin(req.Uri)
+	if same {
+		if auth := c.authorization(req); auth != "" {
+			fmt.Fprintf(buf, "Authorization: %s\r\n", auth)
 		}
 	}
 	for _, s := range req.Header {
 		io.WriteString(buf, s)
 		io.WriteString(buf, "\r\n")
 	}
-	for _, s := range self.Headers {
-		io.WriteString(buf, s)
-		io.WriteString(buf, "\r\n")
+	if same {
+		for _, s := range self.Headers {
+			io.WriteString(buf, s)
+			io.WriteString(buf, "\r\n")
+		}
 	}
 	io.WriteString(buf, "\r\n")
 
@@ -449,68 +442,6 @@ func (self *Client) handleResp(res *Response) (err error) {
 			return
 		}
 	}
-	return
-}
-
-func (self *Client) handle401(res *Response) (err error) {
-	/*
-		RTSP/1.0 401 Unauthorized
-		CSeq: 2
-		Date: Wed, May 04 2016 10:10:51 GMT
-		WWW-Authenticate: Digest realm="LIVE555 Streaming Media", nonce="c633aaf8b83127633cbe98fac1d20d87"
-	*/
-	authval := res.Headers.Get("WWW-Authenticate")
-	hdrval := strings.SplitN(authval, " ", 2)
-	var realm, nonce string
-
-	if len(hdrval) == 2 {
-		for _, field := range strings.Split(hdrval[1], ",") {
-			field = strings.Trim(field, ", ")
-			if keyval := strings.Split(field, "="); len(keyval) == 2 {
-				key := keyval[0]
-				val := strings.Trim(keyval[1], `"`)
-				switch key {
-				case "realm":
-					realm = val
-				case "nonce":
-					nonce = val
-				}
-			}
-		}
-
-		if realm != "" {
-			var username string
-			var password string
-
-			if self.url.User == nil {
-				err = fmt.Errorf("rtsp: no username")
-				return
-			}
-			username = self.url.User.Username()
-			password, _ = self.url.User.Password()
-
-			auth := func(method string) []string {
-				var headers []string
-				if nonce == "" {
-					headers = []string{
-						fmt.Sprintf(`Authorization: Basic %s`, base64.StdEncoding.EncodeToString([]byte(username+":"+password))),
-					}
-				} else {
-					hs1 := md5hash(username + ":" + realm + ":" + password)
-					hs2 := md5hash(method + ":" + self.requestUri)
-					response := md5hash(hs1 + ":" + nonce + ":" + hs2)
-					headers = []string{fmt.Sprintf(
-						`Authorization: Digest username="%s", realm="%s", nonce="%s", uri="%s", response="%s"`,
-						username, realm, nonce, self.requestUri, response)}
-				}
-				return headers
-			}
-			self.conn.authMu.Lock()
-			self.authHeaders = auth
-			self.conn.authMu.Unlock()
-		}
-	}
-
 	return
 }
 
@@ -788,16 +719,22 @@ func (self *Client) Setup(idx []int) (err error) {
 			return fmt.Errorf("rtsp: invalid control URI: %w", parseErr)
 		}
 		uri := control
+		if ref.User != nil {
+			ref.User = nil
+			uri = ref.String()
+		}
 		if !ref.IsAbs() {
 			uri = self.setupBase.resolve(ref)
 		}
-		err = self.setupStream(si, uri)
+		// The 461 transport fallback shares this track's single 401 retry.
+		retried := false
+		err = self.setupStream(si, uri, &retried)
 		if errors.Is(err, errTransportUnsupported) && i == 0 && self.udp == nil {
 			// The server wants RTP over UDP (issue RTSPtoWebRTC#195).
 			if err = self.useUDP(); err != nil {
 				return
 			}
-			err = self.setupStream(si, uri)
+			err = self.setupStream(si, uri, &retried)
 		}
 		if err != nil {
 			return
@@ -821,7 +758,7 @@ func (self *Client) useUDP() error {
 }
 
 // setupStream sends SETUP for stream si over TCP or UDP.
-func (self *Client) setupStream(si int, uri string) (err error) {
+func (self *Client) setupStream(si int, uri string, retried *bool) (err error) {
 	if self.TransportUDP && self.udp == nil {
 		if err = self.useUDP(); err != nil {
 			return
@@ -843,24 +780,32 @@ func (self *Client) setupStream(si int, uri string) (err error) {
 		}
 		req.Header = append(req.Header, fmt.Sprintf("Transport: RTP/AVP/TCP;unicast;interleaved=%d-%d", pair.rtp, pair.rtcp))
 	}
-	if id := self.sessionID(); id != "" {
+	if id := self.sessionID(); id != "" && self.sameOrigin(uri) {
 		req.Header = append(req.Header, "Session: "+id)
 	}
-	seq, err := self.writeRequest(req)
-	if err != nil {
-		return err
-	}
-	res, err := self.waitSetup(seq)
-	if err != nil {
-		return err
+	var res Response
+	for {
+		seq, err := self.writeRequest(req)
+		if err != nil {
+			return err
+		}
+		res, err = self.waitSetup(seq)
+		if err != nil {
+			return err
+		}
+		if res.StatusCode != 401 {
+			break
+		}
+		// Legacy SETUP successes may omit CSeq, but never retry an unbound challenge.
+		if *retried || res.Headers.Get("CSeq") == "" || !self.sameOrigin(uri) || self.handle401(&res) != nil {
+			return &StatusError{Method: req.Method, StatusCode: 401}
+		}
+		*retried = true
 	}
 	if res.StatusCode == 461 {
 		return errTransportUnsupported
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		if err := self.handleResp(&res); err != nil {
-			return err
-		}
 		return fmt.Errorf("rtsp: SETUP %s: status %d", uri, res.StatusCode)
 	}
 	if self.udp != nil {
@@ -1070,14 +1015,7 @@ func (self *Client) Options() error {
 
 func (self *Client) HandleCodecDataChange() (_newcli *Client, err error) {
 	newcli := &Client{}
-	if self.conn != nil {
-		self.conn.authMu.Lock()
-	}
 	*newcli = *self
-	if self.conn != nil {
-		self.conn.authMu.Unlock()
-	}
-
 	newcli.streams = []*Stream{}
 	for _, stream := range self.streams {
 		newstream := &Stream{}
@@ -1589,15 +1527,32 @@ func (self *Client) Play() (err error) {
 			return fmt.Errorf("rtsp: PLAY: %w", err)
 		}
 	}
-	seq, err := self.writeRequest(req)
-	if err != nil {
-		return err
-	}
-	if err = self.waitPlay(seq); err != nil {
+	for attempt := 0; ; attempt++ {
+		seq, err := self.writeRequest(req)
+		if err != nil {
+			return err
+		}
+		res, err := self.waitPlay(seq)
+		if err == nil && res.StatusCode >= 200 && res.StatusCode < 300 {
+			if err = self.acceptPlay(&res); err != nil {
+				return err
+			}
+			break
+		}
 		if initial && self.udp != nil {
 			self.udp.retryPlay = true
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		if res.StatusCode != 401 || attempt != 0 || self.handle401(&res) != nil {
+			return &StatusError{Method: req.Method, StatusCode: res.StatusCode}
+		}
+		if initial && self.udp != nil {
+			if err := self.udp.discardBeforePlay(); err != nil {
+				return fmt.Errorf("rtsp: PLAY: %w", err)
+			}
+		}
 	}
 	if !initial {
 		return nil
@@ -1623,16 +1578,9 @@ func (self *Client) Play() (err error) {
 
 // waitPlay keeps RTP and RTCP in wire order for normal routing after PLAY.
 // UDP readers already queue datagrams from SETUP onwards.
-func (self *Client) waitPlay(seq uint) error {
+func (self *Client) waitPlay(seq uint) (Response, error) {
 	if p := self.conn.playback.Load(); p != nil {
-		res, err := p.response(seq, self.RtspTimeout)
-		if err != nil {
-			return err
-		}
-		if res.StatusCode >= 300 {
-			return fmt.Errorf("rtsp: PLAY: status %d", res.StatusCode)
-		}
-		return self.acceptPlay(&res)
+		return p.response(seq, self.RtspTimeout)
 	}
 	const maxEarlyBlocks = 1024
 	var early [][]byte
@@ -1646,16 +1594,16 @@ func (self *Client) waitPlay(seq uint) error {
 	}
 	for {
 		if d := self.conn.readLimit; !d.IsZero() && !time.Now().Before(d) {
-			return fmt.Errorf("rtsp: PLAY: %w", os.ErrDeadlineExceeded)
+			return Response{}, fmt.Errorf("rtsp: PLAY: %w", os.ErrDeadlineExceeded)
 		}
 		res, err := self.pollRaw()
 		if err != nil {
-			return fmt.Errorf("rtsp: PLAY: %w", err)
+			return Response{}, fmt.Errorf("rtsp: PLAY: %w", err)
 		}
 		if len(res.Block) > 0 {
 			if self.udp == nil {
 				if len(early)+len(self.earlyBlocks) >= maxEarlyBlocks {
-					return fmt.Errorf("rtsp: PLAY: too many early interleaved blocks")
+					return Response{}, fmt.Errorf("rtsp: PLAY: too many early interleaved blocks")
 				}
 				early = append(early, res.Block)
 			}
@@ -1663,19 +1611,15 @@ func (self *Client) waitPlay(seq uint) error {
 		}
 		got, err := res.cseq()
 		if err != nil {
-			return fmt.Errorf("rtsp: PLAY: invalid CSeq: %w", err)
+			return Response{}, fmt.Errorf("rtsp: PLAY: invalid CSeq: %w", err)
 		}
 		if got != seq || (res.StatusCode >= 100 && res.StatusCode < 200) {
 			continue
 		}
-		if res.StatusCode < 200 || res.StatusCode >= 300 {
-			return fmt.Errorf("rtsp: PLAY: status %d", res.StatusCode)
+		if res.StatusCode >= 200 && res.StatusCode < 300 {
+			self.earlyBlocks = append(self.earlyBlocks, early...)
 		}
-		if err := self.acceptPlay(&res); err != nil {
-			return err
-		}
-		self.earlyBlocks = append(self.earlyBlocks, early...)
-		return nil
+		return res, nil
 	}
 }
 
