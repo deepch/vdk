@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/deepch/vdk/av"
@@ -50,6 +51,7 @@ type ReconnectReader struct {
 	opts       ReconnectOptions
 	mu         sync.Mutex
 	client     *Client
+	active     atomic.Pointer[snapshotStore]
 	terminal   error
 	retries    int
 	delay      time.Duration
@@ -108,6 +110,7 @@ func (r *ReconnectReader) disconnect() {
 	if c == nil {
 		return
 	}
+	r.active.Store(nil)
 	err := c.Close()
 	r.client = nil
 	if r.ctx.Err() != nil {
@@ -278,6 +281,7 @@ func (r *ReconnectReader) open() error {
 			r.waiting[i], r.started = true, false
 		}
 	}
+	r.active.Store(c.snapshots)
 	r.base = r.next
 	return nil
 }
