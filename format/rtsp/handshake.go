@@ -109,7 +109,9 @@ func (self *Client) handshake(req Request) (Response, error) {
 			if req.Method == "OPTIONS" {
 				return res, nil
 			}
-		} else if req.Method != "DESCRIBE" {
+		} else if req.Method != "DESCRIBE" || self.reconnect {
+			// Preserve the refusal before a second DESCRIBE can mask it
+			// with EOF and trigger a new connection.
 			return Response{}, status
 		}
 		attempt++

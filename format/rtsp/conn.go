@@ -1,6 +1,7 @@
 package rtsp
 
 import (
+	"context"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -8,10 +9,12 @@ import (
 )
 
 type connWithTimeout struct {
-	Timeout   time.Duration // reader only
-	keepalive keepaliveState
-	playback  atomic.Pointer[playback]
-	readLimit time.Time
+	Timeout    time.Duration // reader only
+	keepalive  keepaliveState
+	playback   atomic.Pointer[playback]
+	readLimit  time.Time
+	ctx        context.Context
+	stopCancel func()
 	net.Conn
 
 	// Session negotiation and reader registration share the shutdown boundary.
@@ -26,9 +29,37 @@ type connWithTimeout struct {
 	cseq                    uint
 	stopping                atomic.Bool
 	teardownOnce, closeOnce sync.Once
+	socketOnce              sync.Once
+	socketErr               error
 	teardownErr, closeErr   error
 	shutdownDeadline        time.Time
 	readers                 sync.WaitGroup
+}
+
+// Interrupt blocked I/O without closing the socket needed by TEARDOWN.
+func (c *connWithTimeout) watchCancellation() {
+	done := make(chan struct{})
+	stop := context.AfterFunc(c.ctx, func() {
+		c.SetDeadline(time.Now())
+		close(done)
+	})
+	// Join an in-flight callback before shutdown installs its own deadline.
+	c.stopCancel = sync.OnceFunc(func() {
+		if !stop() {
+			<-done
+		}
+	})
+}
+
+func (self *connWithTimeout) Close() error {
+	// Both a failed keepalive and normal shutdown can retire this socket.
+	self.socketOnce.Do(func() {
+		if self.stopCancel != nil {
+			self.stopCancel()
+		}
+		self.socketErr = self.Conn.Close()
+	})
+	return self.socketErr
 }
 
 func (self *connWithTimeout) Read(p []byte) (n int, err error) {
@@ -38,6 +69,10 @@ func (self *connWithTimeout) Read(p []byte) (n int, err error) {
 	}
 	if !deadline.IsZero() {
 		self.Conn.SetReadDeadline(deadline)
+	}
+	// Cancellation may have raced the normal deadline update above.
+	if self.ctx != nil && self.ctx.Err() != nil {
+		return 0, self.ctx.Err()
 	}
 	return self.Conn.Read(p)
 }
@@ -50,6 +85,9 @@ func (c *connWithTimeout) write(p []byte, timeout time.Duration) (int, error) {
 	}
 	if c.stopping.Load() {
 		return 0, net.ErrClosed
+	}
+	if c.ctx != nil && c.ctx.Err() != nil {
+		return 0, c.ctx.Err()
 	}
 	return c.Conn.Write(p)
 }

@@ -30,6 +30,9 @@ func (self *Client) teardown(closing bool) error {
 		return nil
 	}
 	c.teardownOnce.Do(func() {
+		if c.stopCancel != nil {
+			c.stopCancel()
+		}
 		limit := shutdownTimeout
 		if self.RtspTimeout > 0 && self.RtspTimeout < limit {
 			limit = self.RtspTimeout
@@ -37,10 +40,17 @@ func (self *Client) teardown(closing bool) error {
 		c.shutdownDeadline = time.Now().Add(limit)
 		// Bound an in-flight write before waiting for the writer lock.
 		if err := c.SetWriteDeadline(c.shutdownDeadline); err != nil {
-			c.teardownErr = err
+			c.teardownErr = c.partialOptionsError()
+			if c.teardownErr == nil {
+				c.teardownErr = err
+			}
 			return
 		}
 		c.stopKeepalive(false)
+		if err := c.partialOptionsError(); err != nil {
+			c.teardownErr = err
+			return
+		}
 		c.wmu.Lock()
 		defer c.wmu.Unlock()
 		// A racing writer may have installed its own deadline before seeing stopping.

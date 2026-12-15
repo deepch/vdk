@@ -3,6 +3,7 @@ package rtsp
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/md5"
 	"crypto/tls"
 	"encoding/base64"
@@ -63,7 +64,8 @@ type Client struct {
 	TransportUDP bool
 	udp          *udpTransport
 
-	stage int
+	reconnect bool
+	stage     int
 
 	setupIdx []int
 	setupMap []int
@@ -123,6 +125,13 @@ func DialTimeout(uri string, timeout time.Duration) (self *Client, err error) {
 // e.g. InsecureSkipVerify for a camera with a self-signed certificate.
 // A nil config verifies the certificate against the URL host.
 func DialTLSTimeout(uri string, timeout time.Duration, config *tls.Config) (self *Client, err error) {
+	return dialContext(context.Background(), uri, timeout, config)
+}
+
+func dialContext(ctx context.Context, uri string, timeout time.Duration, config *tls.Config) (self *Client, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var URL *url.URL
 	if URL, err = url.Parse(uri); err != nil {
 		return
@@ -134,9 +143,9 @@ func DialTLSTimeout(uri string, timeout time.Duration, config *tls.Config) (self
 		config = config.Clone()
 	}
 
-	dailer := net.Dialer{Timeout: timeout}
+	dialer := net.Dialer{Timeout: timeout}
 	var conn net.Conn
-	if conn, err = dailer.Dial("tcp", URL.Host); err != nil {
+	if conn, err = dialer.DialContext(ctx, "tcp", URL.Host); err != nil {
 		return
 	}
 	if secure {
@@ -150,7 +159,7 @@ func DialTLSTimeout(uri string, timeout time.Duration, config *tls.Config) (self
 		if timeout > 0 {
 			tc.SetDeadline(time.Now().Add(timeout))
 		}
-		if err = tc.Handshake(); err != nil {
+		if err = tc.HandshakeContext(ctx); err != nil {
 			conn.Close()
 			return nil, fmt.Errorf("rtsps: %w", err)
 		}
@@ -161,7 +170,12 @@ func DialTLSTimeout(uri string, timeout time.Duration, config *tls.Config) (self
 	u2 := *URL
 	u2.User = nil
 
-	connt := &connWithTimeout{Conn: conn}
+	// Only reconnect sessions supply a cancellable context. Interrupt the
+	// socket without racing Client.Close against SETUP's UDP allocation.
+	connt := &connWithTimeout{Conn: conn, ctx: ctx}
+	if ctx.Done() != nil {
+		connt.watchCancellation()
+	}
 
 	self = &Client{
 		dialTimeout:     timeout,
@@ -1733,6 +1747,9 @@ func (self *Client) readPacket() (av.Packet, error) {
 // readOne drains a pending frame or consumes one transport message.
 // Return the input size so probing also accounts for incomplete frames.
 func (self *Client) readOne(timeout time.Duration) (pkt av.Packet, ok bool, size int, err error) {
+	if self.reconnect && self.conn.ctx.Err() != nil {
+		return pkt, false, 0, self.conn.ctx.Err()
+	}
 	// A timestamp change and marker can complete two frames at once.
 	for i := range self.streams {
 		if pkt, ok = self.popPacket(i); ok {

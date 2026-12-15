@@ -50,7 +50,7 @@ func (c *Client) followRedirect(res Response, hops int) error {
 		cfg.GetClientCertificate = nil
 		cfg.ClientSessionCache = nil
 	}
-	next, err := DialTLSTimeout(u.String(), c.dialTimeout, cfg)
+	next, err := dialContext(c.conn.ctx, u.String(), c.dialTimeout, cfg)
 	if err != nil {
 		return err
 	}

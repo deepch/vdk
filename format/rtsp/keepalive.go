@@ -1,6 +1,7 @@
 package rtsp
 
 import (
+	"io"
 	"net"
 	"sync"
 	"time"
@@ -8,14 +9,15 @@ import (
 
 // Per connection, so a codec change never duplicates the timer or CSeq.
 type keepaliveState struct {
-	mu      sync.Mutex
-	stop    chan struct{}
-	done    chan struct{}
-	closed  bool
-	writing bool
-	last    time.Time
-	period  time.Duration
-	reset   chan time.Duration
+	mu         sync.Mutex
+	stop       chan struct{}
+	done       chan struct{}
+	closed     bool
+	writing    bool
+	partialErr error
+	last       time.Time
+	period     time.Duration
+	reset      chan time.Duration
 }
 
 func (c *Client) keepaliveRequest() Request {
@@ -180,7 +182,7 @@ func (c *Client) startKeepalive() error {
 				writer.conn.wmu.Unlock()
 				if err != nil {
 					// A partial request cannot be retried on this byte stream.
-					writer.conn.Conn.Close()
+					writer.conn.Close()
 					return
 				}
 				timer.Reset(period)
@@ -215,7 +217,7 @@ func (c *connWithTimeout) stopKeepalive(closeConn bool) error {
 	k.mu.Unlock()
 	var err error
 	if closeConn {
-		err = c.Conn.Close()
+		err = c.Close()
 		if p != nil {
 			<-p.done
 		}
@@ -236,7 +238,7 @@ func (c *connWithTimeout) stopKeepalive(closeConn bool) error {
 func (c *connWithTimeout) writeOptions(data []byte, timeout time.Duration) error {
 	k := &c.keepalive
 	k.mu.Lock()
-	if k.stop == nil {
+	if k.stop == nil || c.stopping.Load() || (c.ctx != nil && c.ctx.Err() != nil) {
 		k.mu.Unlock()
 		return nil
 	}
@@ -244,15 +246,42 @@ func (c *connWithTimeout) writeOptions(data []byte, timeout time.Duration) error
 		k.mu.Unlock()
 		return err
 	}
+	// Cancellation may have installed an earlier deadline while we
+	// were setting the normal one. Never start another OPTIONS after it.
+	if c.ctx != nil && c.ctx.Err() != nil {
+		k.mu.Unlock()
+		return nil
+	}
 	k.writing = true
 	k.mu.Unlock()
 	n, err := c.Conn.Write(data)
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.writing = false
-	c.SetWriteDeadline(time.Time{})
-	if n == 0 && k.stop == nil {
+	stopped := k.stop == nil || c.stopping.Load() || (c.ctx != nil && c.ctx.Err() != nil)
+	if !stopped {
+		c.SetWriteDeadline(time.Time{})
+	}
+	if n == 0 && stopped {
 		return nil
 	}
+	if n < len(data) {
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+		if n > 0 {
+			// No subsequent request, including TEARDOWN, can complete this message.
+			k.partialErr = err
+			c.stopping.Store(true)
+		}
+	}
 	return err
+}
+
+// A partial OPTIONS error takes precedence over a later closed-socket error.
+func (c *connWithTimeout) partialOptionsError() error {
+	k := &c.keepalive
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.partialErr
 }
