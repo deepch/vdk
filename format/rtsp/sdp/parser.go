@@ -1,6 +1,7 @@
 package sdp
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/hex"
 	"log"
@@ -158,11 +159,16 @@ func parseRtpmap(media *Media, params string) {
 func parseFmtp(media *Media, params string, ticks *int64) {
 	for _, param := range strings.Split(params, ";") {
 		key, val, ok := strings.Cut(param, "=")
+		key = strings.ToLower(strings.TrimSpace(key))
 		if !ok {
+			switch key {
+			case "constantduration", "config", "sizelength", "indexlength", "indexdeltalength":
+				*ticks = -1
+			}
 			continue
 		}
 		val = strings.TrimSpace(val)
-		switch strings.ToLower(strings.TrimSpace(key)) {
+		switch key {
 		case "constantduration":
 			n, err := strconv.ParseUint(val, 10, 32)
 			if err != nil || n == 0 || (*ticks != 0 && *ticks != int64(n)) {
@@ -172,14 +178,23 @@ func parseFmtp(media *Media, params string, ticks *int64) {
 			}
 		case "config":
 			config, err := hex.DecodeString(val)
-			media.Config = config
-			if err != nil {
+			if err != nil || len(config) == 0 || (media.Config != nil && !bytes.Equal(media.Config, config)) {
 				*ticks = -1
 			}
-		case "sizelength":
-			media.SizeLength, _ = strconv.Atoi(val)
-		case "indexlength":
-			media.IndexLength, _ = strconv.Atoi(val)
+			media.Config = config
+		case "sizelength", "indexlength", "indexdeltalength":
+			// The depacketizer assumes 13/3/3 only when widths are omitted.
+			// Preserve legacy parsing, but don't infer timing for ambiguous AUs.
+			want := uint64(3)
+			if key == "sizelength" {
+				want = 13
+				media.SizeLength, _ = strconv.Atoi(val)
+			} else if key == "indexlength" {
+				media.IndexLength, _ = strconv.Atoi(val)
+			}
+			if n, err := strconv.ParseUint(val, 10, 32); err != nil || n != want {
+				*ticks = -1
+			}
 		case "sprop-vps":
 			val, err := base64.StdEncoding.DecodeString(val)
 			if err == nil {

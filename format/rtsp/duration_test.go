@@ -48,6 +48,8 @@ func TestAACDuration(t *testing.T) {
 	}{
 		{"1190", "", lc}, {"1194", "", 20 * time.Millisecond}, {"1210", "", 1024 * time.Second / 44100},
 		{"1190", ";constantDuration=1024", lc}, {"1190", ";constantDuration=960", 0},
+		{"1190", ";constantDuration", 0}, {"1190", ";sizeLength=bad", 0}, {"1190", ";config=1194", 0},
+		{"1190", ";indexLength=bad", 0}, {"1190", ";indexDeltaLength=4", 0}, {"1190", ";config=1190", lc},
 		{"1190", ";constantDuration=0", 0}, {"1190", ";constantDuration=oops", 0},
 		{"1190", ";constantDuration=4294967296", 0}, {"1190", ";constantDuration=1024;constantDuration=960", 0},
 		{"1190z", "", 0}, {"1191", "", 0}, {"119000", "", 0}, {"2990", "", 0},
