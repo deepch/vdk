@@ -3,6 +3,7 @@ package rtsp
 import (
 	"io"
 	"net"
+	"os"
 	"sync"
 	"time"
 )
@@ -31,20 +32,22 @@ func (c *Client) keepaliveRequest() Request {
 // SendRtpKeepalive retains the manual interval check for clients using
 // low-level requests. After PLAY the connection timer owns the schedule.
 func (c *Client) SendRtpKeepalive() error {
-	if c.conn == nil {
+	deadline := time.Now().Add(keepaliveTimeout(c.RtspTimeout))
+	conn := c.conn
+	if conn == nil {
 		if c.keepAliveInterval() <= 0 {
 			return nil
 		}
 		return net.ErrClosed
 	}
-	k := &c.conn.keepalive
+	k := &conn.keepalive
 	k.mu.Lock()
 	period := c.keepAliveInterval()
 	if period <= 0 {
 		k.mu.Unlock()
 		return nil
 	}
-	if k.closed || c.conn.stopping.Load() {
+	if k.closed || conn.stopping.Load() {
 		k.mu.Unlock()
 		return net.ErrClosed
 	}
@@ -60,9 +63,14 @@ func (c *Client) SendRtpKeepalive() error {
 	if !due {
 		return nil
 	}
-	c.conn.wmu.Lock()
-	defer c.conn.wmu.Unlock()
-	_, err := c.writeRequestLocked(c.keepaliveRequest(), keepaliveTimeout(c.RtspTimeout), manualRequest)
+	if !conn.wmu.lockUntil(deadline) {
+		return os.ErrDeadlineExceeded
+	}
+	defer conn.wmu.Unlock()
+	if conn.stopping.Load() {
+		return net.ErrClosed
+	}
+	_, err := c.writeRequestLocked(c.keepaliveRequest(), deadline, manualRequest)
 	return err
 }
 
@@ -178,7 +186,7 @@ func (c *Client) startKeepalive() error {
 					continue
 				default:
 				}
-				_, err := writer.writeRequestLocked(req, timeout, timerRequest)
+				_, err := writer.writeRequestLocked(req, time.Now().Add(timeout), timerRequest)
 				writer.conn.wmu.Unlock()
 				if err != nil {
 					// A partial request cannot be retried on this byte stream.
@@ -235,14 +243,14 @@ func (c *connWithTimeout) stopKeepalive(closeConn bool) error {
 
 // Serialize deadline installation with cancellation, never the write itself.
 // A cancelled write that sent no bytes leaves the stream usable for TEARDOWN.
-func (c *connWithTimeout) writeOptions(data []byte, timeout time.Duration) error {
+func (c *connWithTimeout) writeOptions(data []byte, deadline time.Time) error {
 	k := &c.keepalive
 	k.mu.Lock()
 	if k.stop == nil || c.stopping.Load() || (c.ctx != nil && c.ctx.Err() != nil) {
 		k.mu.Unlock()
 		return nil
 	}
-	if err := c.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+	if err := c.SetWriteDeadline(deadline); err != nil {
 		k.mu.Unlock()
 		return err
 	}

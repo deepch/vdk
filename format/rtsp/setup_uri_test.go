@@ -6,7 +6,11 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 )
+
+func (*setupRecorder) SetReadDeadline(time.Time) error  { return nil }
+func (*setupRecorder) SetWriteDeadline(time.Time) error { return nil }
 
 type setupRecorder struct {
 	net.Conn

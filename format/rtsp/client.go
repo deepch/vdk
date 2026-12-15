@@ -53,7 +53,7 @@ type Client struct {
 
 	SkipErrRtpBlock bool
 
-	RtspTimeout         time.Duration
+	RtspTimeout         time.Duration // Per command (default 10s). Positive values also bound media I/O.
 	RtpTimeout          time.Duration
 	RtpKeepAliveTimeout time.Duration // Positive values override the server Session timeout.
 
@@ -114,6 +114,7 @@ func (res *Response) cseq() (uint, error) {
 
 // DialTimeout connects to an rtsp:// or rtsps:// URL. For rtsps the
 // server certificate is verified; use DialTLSTimeout for other settings.
+// TCP and TLS share the timeout, which defaults to 10s for nonpositive values.
 func DialTimeout(uri string, timeout time.Duration) (self *Client, err error) {
 	return DialTLSTimeout(uri, timeout, nil)
 }
@@ -140,7 +141,8 @@ func dialContext(ctx context.Context, uri string, timeout time.Duration, config 
 		config = config.Clone()
 	}
 
-	dialer := net.Dialer{Timeout: timeout}
+	deadline := operationDeadline(timeout)
+	dialer := net.Dialer{Deadline: deadline}
 	var conn net.Conn
 	if conn, err = dialer.DialContext(ctx, "tcp", URL.Host); err != nil {
 		return
@@ -153,9 +155,7 @@ func dialContext(ctx context.Context, uri string, timeout time.Duration, config 
 			config.ServerName = URL.Hostname()
 		}
 		tc := tls.Client(conn, config)
-		if timeout > 0 {
-			tc.SetDeadline(time.Now().Add(timeout))
-		}
+		tc.SetDeadline(deadline)
 		if err = tc.HandshakeContext(ctx); err != nil {
 			conn.Close()
 			return nil, fmt.Errorf("rtsps: %w", err)
@@ -208,11 +208,7 @@ func (self *Client) allCodecDataReady() bool {
 func (self *Client) probe() error {
 	deadline := time.Now().Add(10 * time.Second)
 	if self.udp == nil && self.conn.playback.Load() == nil {
-		self.conn.readLimit = deadline
-		defer func() {
-			self.conn.readLimit = time.Time{}
-			self.conn.SetReadDeadline(time.Time{})
-		}()
+		defer self.conn.limitReads(deadline)()
 	}
 	var packets []av.Packet
 	remaining := 16 << 20
@@ -288,18 +284,20 @@ func (self *Client) Streams() (streams []av.CodecData, err error) {
 }
 
 func (self *Client) WriteRequest(req Request) error {
-	_, err := self.writeRequest(req)
+	_, err := self.writeRequest(req, operationDeadline(self.RtspTimeout))
 	return err
 }
 
-func (self *Client) writeRequest(req Request) (uint, error) {
+func (self *Client) writeRequest(req Request, deadline time.Time) (uint, error) {
 	c := self.conn
-	c.wmu.Lock()
+	if !c.wmu.lockUntil(deadline) {
+		return 0, os.ErrDeadlineExceeded
+	}
 	defer c.wmu.Unlock()
 	if c.stopping.Load() {
 		return 0, net.ErrClosed
 	}
-	return self.writeRequestLocked(req, self.RtspTimeout, foregroundRequest)
+	return self.writeRequestLocked(req, deadline, foregroundRequest)
 }
 
 type requestKind uint8
@@ -311,7 +309,7 @@ const (
 	finalRequest
 )
 
-func (self *Client) writeRequestLocked(req Request, timeout time.Duration, kind requestKind) (seq uint, err error) {
+func (self *Client) writeRequestLocked(req Request, deadline time.Time, kind requestKind) (seq uint, err error) {
 	c := self.conn
 	c.cseq++
 	seq = c.cseq
@@ -356,9 +354,9 @@ func (self *Client) writeRequestLocked(req Request, timeout time.Duration, kind 
 		return
 	}
 	if kind == timerRequest {
-		return seq, c.writeOptions(bufout, timeout)
+		return seq, c.writeOptions(bufout, deadline)
 	}
-	if _, err = c.write(bufout, timeout); err != nil && kind == foregroundRequest && p != nil {
+	if _, err = c.write(bufout, deadline); err != nil && kind == foregroundRequest && p != nil {
 		p.forget(seq)
 	}
 	return
@@ -523,8 +521,6 @@ func (self *Client) findRTSP() (block []byte, data []byte, err error) {
 			peek = _peek[0:0]
 		}
 	}
-
-	return
 }
 
 func (self *Client) readLFLF() (block []byte, data []byte, err error) {
@@ -578,8 +574,6 @@ func (self *Client) readLFLF() (block []byte, data []byte, err error) {
 
 		pos++
 	}
-
-	return
 }
 
 func (self *Client) readResp(b []byte) (res Response, err error) {
@@ -594,22 +588,6 @@ func (self *Client) readResp(b []byte) (res Response, err error) {
 		}
 	}
 	return
-}
-
-func (self *Client) poll() (res Response, err error) {
-	res, err = self.pollRaw()
-	if err == nil && res.Block == nil && !self.conn.stopping.Load() {
-		err = self.handleResp(&res)
-	}
-	return
-}
-
-// pollRaw reads one message without applying response side effects.
-func (self *Client) pollRaw() (res Response, err error) {
-	if p := self.conn.playback.Load(); p != nil {
-		return p.response(0, self.RtspTimeout)
-	}
-	return self.readWire()
 }
 
 func (self *Client) readWire() (res Response, err error) {
@@ -639,18 +617,27 @@ func (self *Client) readWire() (res Response, err error) {
 		}
 		return
 	}
-
-	return
 }
 
+// ReadResponse gives a standalone response read its own command budget.
 func (self *Client) ReadResponse() (res Response, err error) {
-	for {
-		if res, err = self.poll(); err != nil {
-			return
+	deadline := operationDeadline(self.RtspTimeout)
+	if p := self.conn.playback.Load(); p != nil {
+		res, err = p.response(0, deadline)
+	} else {
+		defer self.conn.limitReads(deadline)()
+		for {
+			if !time.Now().Before(deadline) {
+				return Response{}, os.ErrDeadlineExceeded
+			}
+			res, err = self.readWire()
+			if err != nil || res.StatusCode >= 200 {
+				break
+			}
 		}
-		if res.StatusCode > 0 {
-			return
-		}
+	}
+	if err == nil && !self.conn.stopping.Load() {
+		err = self.handleResp(&res)
 	}
 	return
 }
@@ -727,14 +714,15 @@ func (self *Client) Setup(idx []int) (err error) {
 			uri = self.setupBase.resolve(ref)
 		}
 		// The 461 transport fallback shares this track's single 401 retry.
+		deadline := operationDeadline(self.RtspTimeout)
 		retried := false
-		err = self.setupStream(si, uri, &retried)
+		err = self.setupStream(si, uri, &retried, deadline)
 		if errors.Is(err, errTransportUnsupported) && i == 0 && self.udp == nil {
 			// The server wants RTP over UDP (issue RTSPtoWebRTC#195).
 			if err = self.useUDP(); err != nil {
 				return
 			}
-			err = self.setupStream(si, uri, &retried)
+			err = self.setupStream(si, uri, &retried, deadline)
 		}
 		if err != nil {
 			return
@@ -758,7 +746,7 @@ func (self *Client) useUDP() error {
 }
 
 // setupStream sends SETUP for stream si over TCP or UDP.
-func (self *Client) setupStream(si int, uri string, retried *bool) (err error) {
+func (self *Client) setupStream(si int, uri string, retried *bool, deadline time.Time) (err error) {
 	if self.TransportUDP && self.udp == nil {
 		if err = self.useUDP(); err != nil {
 			return
@@ -785,11 +773,11 @@ func (self *Client) setupStream(si int, uri string, retried *bool) (err error) {
 	}
 	var res Response
 	for {
-		seq, err := self.writeRequest(req)
+		seq, err := self.writeRequest(req, deadline)
 		if err != nil {
 			return err
 		}
-		res, err = self.waitSetup(seq)
+		res, err = self.waitSetup(seq, deadline)
 		if err != nil {
 			return err
 		}
@@ -824,22 +812,16 @@ func (self *Client) setupStream(si int, uri string, retried *bool) (err error) {
 // waitSetup defers response side effects until transport validation.
 // Some devices omit CSeq on successful SETUP. Only a matched response
 // may trigger an authentication retry or a transport switch.
-func (self *Client) waitSetup(seq uint) (Response, error) {
+func (self *Client) waitSetup(seq uint, deadline time.Time) (Response, error) {
 	if p := self.conn.playback.Load(); p != nil {
-		return p.response(seq, self.RtspTimeout)
+		return p.response(seq, deadline)
 	}
-	if self.RtspTimeout > 0 {
-		self.conn.readLimit = time.Now().Add(self.RtspTimeout)
-		defer func() {
-			self.conn.readLimit = time.Time{}
-			self.conn.SetReadDeadline(time.Time{})
-		}()
-	}
+	defer self.conn.limitReads(deadline)()
 	for {
-		if d := self.conn.readLimit; !d.IsZero() && !time.Now().Before(d) {
+		if !time.Now().Before(deadline) {
 			return Response{}, fmt.Errorf("rtsp: SETUP: %w", os.ErrDeadlineExceeded)
 		}
-		res, err := self.pollRaw()
+		res, err := self.readWire()
 		if err != nil {
 			return Response{}, fmt.Errorf("rtsp: SETUP: %w", err)
 		}
@@ -1516,6 +1498,7 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 }
 
 func (self *Client) Play() (err error) {
+	deadline := operationDeadline(self.RtspTimeout)
 	req := Request{
 		Method: "PLAY",
 		Uri:    self.requestUri,
@@ -1526,16 +1509,16 @@ func (self *Client) Play() (err error) {
 	// attempts can leave rejected datagrams to discard on a retry.
 	initial := self.conn.playback.Load() == nil
 	if initial && self.udp != nil && self.udp.retryPlay {
-		if err := self.udp.discardBeforePlay(); err != nil {
+		if err := self.udp.discardBeforePlay(deadline); err != nil {
 			return fmt.Errorf("rtsp: PLAY: %w", err)
 		}
 	}
 	for attempt := 0; ; attempt++ {
-		seq, err := self.writeRequest(req)
+		seq, err := self.writeRequest(req, deadline)
 		if err != nil {
 			return err
 		}
-		res, err := self.waitPlay(seq)
+		res, err := self.waitPlay(seq, deadline)
 		if err == nil && res.StatusCode >= 200 && res.StatusCode < 300 {
 			if err = self.acceptPlay(&res); err != nil {
 				return err
@@ -1552,7 +1535,7 @@ func (self *Client) Play() (err error) {
 			return &StatusError{Method: req.Method, StatusCode: res.StatusCode}
 		}
 		if initial && self.udp != nil {
-			if err := self.udp.discardBeforePlay(); err != nil {
+			if err := self.udp.discardBeforePlay(deadline); err != nil {
 				return fmt.Errorf("rtsp: PLAY: %w", err)
 			}
 		}
@@ -1581,25 +1564,19 @@ func (self *Client) Play() (err error) {
 
 // waitPlay keeps RTP and RTCP in wire order for normal routing after PLAY.
 // UDP readers already queue datagrams from SETUP onwards.
-func (self *Client) waitPlay(seq uint) (Response, error) {
+func (self *Client) waitPlay(seq uint, deadline time.Time) (Response, error) {
 	if p := self.conn.playback.Load(); p != nil {
-		return p.response(seq, self.RtspTimeout)
+		return p.response(seq, deadline)
 	}
 	const maxEarlyBlocks = 1024
 	var early [][]byte
 	// Provisional responses and early media must not renew the timeout.
-	if self.RtspTimeout > 0 {
-		self.conn.readLimit = time.Now().Add(self.RtspTimeout)
-		defer func() {
-			self.conn.readLimit = time.Time{}
-			self.conn.SetReadDeadline(time.Time{})
-		}()
-	}
+	defer self.conn.limitReads(deadline)()
 	for {
-		if d := self.conn.readLimit; !d.IsZero() && !time.Now().Before(d) {
+		if !time.Now().Before(deadline) {
 			return Response{}, fmt.Errorf("rtsp: PLAY: %w", os.ErrDeadlineExceeded)
 		}
-		res, err := self.pollRaw()
+		res, err := self.readWire()
 		if err != nil {
 			return Response{}, fmt.Errorf("rtsp: PLAY: %w", err)
 		}
@@ -1729,7 +1706,7 @@ func (self *Client) readOne(timeout time.Duration) (pkt av.Packet, ok bool, size
 		if res.Block, err = p.block(timeout); err != nil {
 			return
 		}
-	} else if res, err = self.pollRaw(); err != nil || len(res.Block) == 0 {
+	} else if res, err = self.readWire(); err != nil || len(res.Block) == 0 {
 		return
 	}
 	size = len(res.Block)

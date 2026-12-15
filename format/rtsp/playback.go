@@ -81,7 +81,7 @@ func (p *playback) route(res Response) {
 
 // ReadResponse claims the oldest unclaimed command. A repeated PLAY
 // waits for its own sequence even if earlier commands are outstanding.
-func (p *playback) response(seq uint, timeout time.Duration) (Response, error) {
+func (p *playback) response(seq uint, deadline time.Time) (Response, error) {
 	p.mu.Lock()
 	var target *pendingRequest
 	for _, r := range p.pending {
@@ -101,12 +101,12 @@ func (p *playback) response(seq uint, timeout time.Duration) (Response, error) {
 			p.forget(target.seq)
 		}
 	}()
-	var expired <-chan time.Time
-	if timeout > 0 {
-		timer := time.NewTimer(timeout)
-		defer timer.Stop()
-		expired = timer.C
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return Response{}, os.ErrDeadlineExceeded
 	}
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
 	select {
 	case res := <-target.reply:
 		return res, nil
@@ -132,7 +132,7 @@ func (p *playback) response(seq uint, timeout time.Duration) (Response, error) {
 		default:
 			return Response{}, p.err
 		}
-	case <-expired:
+	case <-timer.C:
 		return Response{}, os.ErrDeadlineExceeded
 	}
 }

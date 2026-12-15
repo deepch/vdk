@@ -19,31 +19,21 @@ func (e *StatusError) Error() string {
 
 // roundTrip matches one pre-PLAY request without applying response side effects.
 // A single deadline covers the write, early media and all interim responses.
-func (self *Client) roundTrip(req Request) (Response, error) {
+func (self *Client) roundTrip(req Request, deadline time.Time) (Response, error) {
 	conn := self.conn
-	if p := conn.playback.Load(); p != nil {
-		seq, err := self.writeRequest(req)
-		if err != nil {
-			return Response{}, err
-		}
-		return p.response(seq, self.RtspTimeout)
-	}
-	if self.RtspTimeout > 0 {
-		conn.readLimit = time.Now().Add(self.RtspTimeout)
-		defer func() {
-			conn.readLimit = time.Time{}
-			conn.SetReadDeadline(time.Time{})
-		}()
-	}
-	seq, err := self.writeRequest(req)
+	seq, err := self.writeRequest(req, deadline)
 	if err != nil {
 		return Response{}, fmt.Errorf("rtsp: %s: %w", req.Method, err)
 	}
+	if p := conn.playback.Load(); p != nil {
+		return p.response(seq, deadline)
+	}
+	defer conn.limitReads(deadline)()
 	for {
-		if d := conn.readLimit; !d.IsZero() && !time.Now().Before(d) {
+		if !time.Now().Before(deadline) {
 			return Response{}, fmt.Errorf("rtsp: %s: %w", req.Method, os.ErrDeadlineExceeded)
 		}
-		res, err := self.pollRaw()
+		res, err := self.readWire()
 		if err != nil {
 			return Response{}, fmt.Errorf("rtsp: %s: %w", req.Method, err)
 		}
@@ -66,9 +56,10 @@ func (self *Client) roundTrip(req Request) (Response, error) {
 	}
 }
 
-// A redirect starts a fresh DESCRIBE retry budget at the new URI.
+// A redirect resets the DESCRIBE attempt count but keeps the original deadline.
 // OPTIONS can establish authentication for the following DESCRIBE.
 func (self *Client) handshake(req Request) (Response, error) {
+	deadline := operationDeadline(self.RtspTimeout)
 	for hops, attempt := 0, 1; ; {
 		req.Uri = self.requestUri
 		if req.Method == "OPTIONS" {
@@ -77,7 +68,7 @@ func (self *Client) handshake(req Request) (Response, error) {
 				req.Header = []string{"Session: " + id}
 			}
 		}
-		res, err := self.roundTrip(req)
+		res, err := self.roundTrip(req, deadline)
 		if err != nil {
 			return Response{}, err
 		}
@@ -89,7 +80,7 @@ func (self *Client) handshake(req Request) (Response, error) {
 		}
 		status := &StatusError{Method: req.Method, StatusCode: res.StatusCode}
 		if res.StatusCode == 302 {
-			if err := self.followRedirect(res, hops); err != nil {
+			if err := self.followRedirect(res, hops, deadline); err != nil {
 				return Response{}, fmt.Errorf("%w: %w", status, err)
 			}
 			hops++

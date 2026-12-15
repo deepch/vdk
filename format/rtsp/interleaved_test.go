@@ -6,7 +6,11 @@ import (
 	"fmt"
 	"net"
 	"testing"
+	"time"
 )
+
+func (*channelConn) SetReadDeadline(time.Time) error  { return nil }
+func (*channelConn) SetWriteDeadline(time.Time) error { return nil }
 
 type channelConn struct {
 	net.Conn
