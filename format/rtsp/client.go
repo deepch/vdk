@@ -1194,6 +1194,10 @@ func (self *Stream) handleH264Payload(timestamp uint32, packet []byte) (err erro
 	*/
 	switch {
 	case naluType >= 1 && naluType <= 5:
+		// Keep parsing the tail for codec errors, but never queue its slices.
+		if self.auDamaged {
+			return nil
+		}
 		// One slice of the current picture; handleRtpPacket emits the
 		// whole access unit. The block buffer is reused, so copy.
 		if naluType == 5 {
@@ -1322,10 +1326,13 @@ func (self *Stream) handleH264Payload(timestamp uint32, packet []byte) (err erro
 			containing two single-time aggregation units
 		*/
 		packet = packet[1:]
-		for len(packet) >= 2 {
+		for len(packet) > 0 {
+			if len(packet) < 2 {
+				return fmt.Errorf("rtp: truncated H264 STAP-A length")
+			}
 			size := int(packet[0])<<8 | int(packet[1])
 			if size+2 > len(packet) {
-				break
+				return fmt.Errorf("rtp: truncated H264 STAP-A NAL unit")
 			}
 			if err = self.handleH264Payload(timestamp, packet[2:size+2]); err != nil {
 				return
@@ -1469,6 +1476,7 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 		// complete even if its marker packet was lost.
 		if timestamp != self.auTS {
 			self.flushAU()
+			self.auDamaged = false
 			// A fragment whose end packet was lost cannot continue
 			// into another picture.
 			self.fuStarted = false
@@ -1487,6 +1495,16 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 				self.fuBuffer = nil
 			}
 			err = self.handleH264Payload(timestamp, payload)
+			if err != nil {
+				// A later NAL can fail after earlier slices have been appended.
+				// Discard the whole picture, leaving completed frames in out.
+				self.auDamaged = true
+				self.au = nil
+				self.auKey = false
+				self.fuStarted = false
+				self.fuBuffer = nil
+				return err
+			}
 			if self.fuStarted {
 				self.fuNextSeq = seq + 1
 				self.fuSSRC = ssrc

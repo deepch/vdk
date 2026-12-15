@@ -40,9 +40,10 @@ type Stream struct {
 	// H.264/H.265 access unit being assembled: every slice NAL unit of one
 	// picture, which share an RTP timestamp. It is complete at the RTP
 	// marker bit or when the timestamp changes.
-	au    [][]byte
-	auTS  uint32
-	auKey bool
+	au        [][]byte
+	auTS      uint32
+	auKey     bool
+	auDamaged bool // H.264 payload error, discard slices until the timestamp changes
 
 	// frames ready to be returned by ReadPacket, oldest first
 	out []frame
