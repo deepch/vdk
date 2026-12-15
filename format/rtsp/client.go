@@ -1135,34 +1135,46 @@ func (self *Stream) makeCodecData() (err error) {
 	return
 }
 
-func (self *Stream) handleBuggyAnnexbH264Packet(timestamp uint32, packet []byte) (isBuggy bool, err error) {
-	if len(packet) >= 4 && packet[0] == 0 && packet[1] == 0 && packet[2] == 0 && packet[3] == 1 {
-		isBuggy = true
-		if nalus, typ := h264parser.SplitNALUs(packet); typ != h264parser.NALU_RAW {
-			for _, nalu := range nalus {
-				if len(nalu) > 0 {
-					if err = self.handleH264Payload(timestamp, nalu); err != nil {
-						return
-					}
-				}
+// Some cameras send Annex B inside RTP. Split explicitly since SplitNALUs
+// tries AVCC first and can mistake a start code and NAL header for a length.
+func (self *Stream) handleH264AnnexB(timestamp uint32, data []byte) error {
+	for len(data) > 0 {
+		nalu, rest, found := bytes.Cut(data, h264parser.StartCodeBytes)
+		if found {
+			// A four-byte start code has one extra zero before 00 00 01.
+			nalu = bytes.TrimSuffix(nalu, []byte{0})
+		}
+		if len(nalu) > 0 {
+			if err := self.handleH264Payload(timestamp, nalu); err != nil {
+				return err
 			}
 		}
+		data = rest
 	}
-	return
+	return nil
 }
 
 func (self *Stream) handleH264Payload(timestamp uint32, packet []byte) (err error) {
-	if len(packet) < 2 {
-		err = fmt.Errorf("rtp: h264 packet too short")
-		return
+	if len(packet) == 0 {
+		return fmt.Errorf("rtp: h264 packet too short")
 	}
-
-	var isBuggy bool
-	if isBuggy, err = self.handleBuggyAnnexbH264Packet(timestamp, packet); isBuggy {
-		return
-	}
-
 	naluType := packet[0] & 0x1f
+	switch naluType {
+	case 0:
+		if data, ok := bytes.CutPrefix(packet, h264parser.StartCodeBytes); ok {
+			return self.handleH264AnnexB(timestamp, data)
+		}
+		if data, ok := bytes.CutPrefix(packet, []byte{0, 0, 0, 1}); ok {
+			return self.handleH264AnnexB(timestamp, data)
+		}
+		return nil
+	case 30, 31:
+		// Ignore unspecified units without skipping RTP marker processing.
+		return nil
+	}
+	if len(packet) < 2 {
+		return fmt.Errorf("rtp: h264 packet too short")
+	}
 
 	/*
 		Table 7-1 – NAL unit type codes
