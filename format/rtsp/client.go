@@ -68,6 +68,13 @@ type Client struct {
 	TransportUDP bool
 	udp          *udpTransport
 
+	// SyncAV aligns RTP presentation timestamps across tracks using PLAY
+	// RTP-Info and RTCP sender reports. Set before SETUP. Serialize PLAY
+	// with packet reads. See TIMELINE.md for fallback and limitations.
+	SyncAV     bool
+	timeline   *timeline
+	probeTimes []frameTime
+
 	reconnect bool
 	stage     int
 
@@ -215,10 +222,12 @@ func (self *Client) allCodecDataReady() bool {
 // output local until all selected tracks are ready, in demux order.
 func (self *Client) probe() error {
 	deadline := time.Now().Add(10 * time.Second)
-	if self.udp == nil && self.conn.playback.Load() == nil {
+	if self.timeline == nil && self.udp == nil && self.conn.playback.Load() == nil {
 		defer self.conn.limitReads(deadline)()
 	}
 	var packets []av.Packet
+	self.probeTimes = nil
+	var budget mediaBudget
 	remaining := 16 << 20
 	for n := 0; !self.allCodecDataReady(); n++ {
 		timeout := time.Until(deadline)
@@ -227,6 +236,12 @@ func (self *Client) probe() error {
 		}
 		if self.RtspTimeout > 0 && self.RtspTimeout < timeout {
 			timeout = self.RtspTimeout
+		}
+		if self.timeline != nil && self.RtspTimeout > 0 {
+			timeout = min(timeout, budget.remaining(self))
+			if timeout <= 0 {
+				return os.ErrDeadlineExceeded
+			}
 		}
 		pkt, ok, size, err := self.readOne(timeout)
 		if err != nil {
@@ -746,6 +761,9 @@ func (self *Client) useUDP() error {
 		return err
 	}
 	self.udp = newUDPTransport(net.ParseIP(host))
+	if self.SyncAV {
+		self.udp.reports = make(chan udpPacket, maxUDPReports)
+	}
 	return nil
 }
 
@@ -1578,7 +1596,12 @@ func (self *Client) Play() (err error) {
 		}
 	}
 	var accepted Response
+	var oldMedia, oldReports int
 	for attempt := 0; ; attempt++ {
+		// Keep datagrams sent in response to this PLAY, even before its reply.
+		if self.timeline != nil && self.udp != nil {
+			oldMedia, oldReports = len(self.udp.packets), len(self.udp.reports)
+		}
 		seq, err := self.writeRequest(req, deadline)
 		if err != nil {
 			return err
@@ -1607,6 +1630,15 @@ func (self *Client) Play() (err error) {
 		}
 	}
 	if !initial {
+		if self.timeline != nil {
+			self.earlyBlocks = nil
+			for range oldMedia {
+				<-self.udp.packets
+			}
+			for range oldReports {
+				<-self.udp.reports
+			}
+		}
 		self.recordResponse("PLAY", accepted)
 		return nil
 	}
@@ -1634,7 +1666,7 @@ func (self *Client) Play() (err error) {
 // UDP readers already queue datagrams from SETUP onwards.
 func (self *Client) waitPlay(seq uint, deadline time.Time) (Response, error) {
 	if p := self.conn.playback.Load(); p != nil {
-		return p.response(seq, deadline)
+		return p.waitResponse(seq, deadline, self.timeline != nil)
 	}
 	const maxEarlyBlocks = 1024
 	var early [][]byte
@@ -1665,7 +1697,11 @@ func (self *Client) waitPlay(seq uint, deadline time.Time) (Response, error) {
 			continue
 		}
 		if res.StatusCode >= 200 && res.StatusCode < 300 {
-			self.earlyBlocks = append(self.earlyBlocks, early...)
+			if self.timeline != nil {
+				self.earlyBlocks = nil
+			} else {
+				self.earlyBlocks = append(self.earlyBlocks, early...)
+			}
 		}
 		return res, nil
 	}
@@ -1677,15 +1713,16 @@ func (self *Client) handleBlock(block []byte) (pkt av.Packet, ok bool, err error
 		return pkt, false, fmt.Errorf("rtsp: unknown interleaved channel %d", block[1])
 	}
 	if rtcp {
+		if self.timeline != nil {
+			self.timeline.reports(i, block[4:])
+		}
 		if self.DebugRtp {
 			fmt.Println("rtsp: rtcp block len", len(block)-4)
 		}
 		return
 	}
 
-	stream := self.streams[i]
-
-	herr := stream.handleRtpPacket(block[4:])
+	herr := self.media(i, block[4:])
 	if herr != nil {
 		if !self.SkipErrRtpBlock {
 			err = herr
@@ -1698,9 +1735,6 @@ func (self *Client) handleBlock(block []byte) (pkt av.Packet, ok bool, err error
 }
 
 // popPacket returns the oldest ready frame of stream i.
-//
-// TODO: sync AV by RTCP SR NTP timestamps (RFC 3550); each stream's Time
-// starts at its own first packet.
 func (self *Client) popPacket(i int) (pkt av.Packet, ok bool) {
 	stream := self.streams[i]
 	if len(stream.out) == 0 {
@@ -1715,10 +1749,21 @@ func (self *Client) popPacket(i int) (pkt av.Packet, ok bool) {
 		Idx:        int8(self.setupMap[i]),
 		Duration:   f.duration,
 	}
+	var ft frameTime
+	if self.timeline != nil {
+		if s := self.timeline.tracks[i].current; s != nil {
+			ft = frameTime{s, s.at(f.ts)}
+		}
+		if self.stage == stageWaitCodecData {
+			self.probeTimes = append(self.probeTimes, ft)
+		}
+	}
 	if f.pes != nil {
 		pkt.Time, pkt.CompositionTime = stream.pes.clock.times(*f.pes)
-	} else {
+	} else if ft.source == nil {
 		pkt.Time = stream.time(f.ts)
+	} else if self.stage != stageWaitCodecData {
+		pkt.Time = ft.stamp(self.timeline)
 	}
 	if self.DebugRtp {
 		fmt.Println("rtp: pktout", pkt.Idx, pkt.Time, len(pkt.Data))
@@ -1731,10 +1776,26 @@ func (self *Client) readPacket() (av.Packet, error) {
 		pkt := self.probed[0]
 		self.probed[0] = av.Packet{}
 		self.probed = self.probed[1:]
+		if len(self.probeTimes) > 0 {
+			ft := self.probeTimes[0]
+			self.probeTimes[0] = frameTime{}
+			self.probeTimes = self.probeTimes[1:]
+			if ft.source != nil {
+				pkt.Time = ft.stamp(self.timeline)
+			}
+		}
 		return pkt, nil
 	}
+	var budget mediaBudget
 	for {
-		pkt, ok, _, err := self.readOne(self.RtspTimeout)
+		timeout := self.RtspTimeout
+		if self.timeline != nil && timeout > 0 {
+			timeout = budget.remaining(self)
+			if timeout <= 0 {
+				return av.Packet{}, os.ErrDeadlineExceeded
+			}
+		}
+		pkt, ok, _, err := self.readOne(timeout)
 		if ok || err != nil {
 			return pkt, err
 		}
@@ -1763,7 +1824,13 @@ func (self *Client) readOne(timeout time.Duration) (pkt av.Packet, ok bool, size
 		if !stream.validRTP(p.data) {
 			return
 		}
-		if herr := stream.handleRtpPacket(p.data); herr != nil && !self.SkipErrRtpBlock {
+		if self.timeline != nil {
+			for n := len(self.udp.reports); n > 0; n-- {
+				report := <-self.udp.reports
+				self.timeline.reports(report.stream, report.data)
+			}
+		}
+		if herr := self.media(p.stream, p.data); herr != nil && !self.SkipErrRtpBlock {
 			err = herr
 			return
 		}
@@ -1779,8 +1846,13 @@ func (self *Client) readOne(timeout time.Duration) (pkt av.Packet, ok bool, size
 		if res.Block, err = p.block(timeout); err != nil {
 			return
 		}
-	} else if res, err = self.readWire(); err != nil || len(res.Block) == 0 {
-		return
+	} else {
+		if self.timeline != nil && timeout > 0 {
+			defer self.conn.limitReads(time.Now().Add(timeout))()
+		}
+		if res, err = self.readWire(); err != nil || len(res.Block) == 0 {
+			return
+		}
 	}
 	size = len(res.Block)
 	pkt, ok, err = self.handleBlock(res.Block)

@@ -31,6 +31,7 @@ type ReconnectOptions struct {
 	TLSConfig    *tls.Config
 	Headers      []string
 	TransportUDP bool
+	SyncAV       bool // Enable Client.SyncAV independently for each new connection.
 	DisableAudio bool
 	KeepAlive    time.Duration
 	// SelectTracks runs on each fresh DESCRIBE. Return SDP indexes in stable
@@ -62,6 +63,7 @@ type ReconnectReader struct {
 	waiting    []bool
 	started    bool
 	base, next time.Duration
+	firstSync  bool
 }
 
 var _ av.DemuxCloser = (*ReconnectReader)(nil)
@@ -166,6 +168,12 @@ func (r *ReconnectReader) run(read bool) (av.Packet, error) {
 				if !r.accept(p) {
 					continue
 				}
+				// An SR can put the first accepted frame before the local
+				// origin. Shift the entire replacement session only once.
+				if r.firstSync {
+					r.base -= min(p.Time, 0)
+					r.firstSync = false
+				}
 				p.Time += r.base
 				r.next = max(r.next, p.Time+time.Millisecond)
 				r.retries, r.delay = 0, r.opts.InitialDelay
@@ -239,6 +247,7 @@ func (r *ReconnectReader) open() error {
 	r.client = c
 	c.reconnect = true
 	c.MP2TDecodeTime = r.mp2tDecodeTime
+	c.SyncAV = o.SyncAV
 	c.RtspTimeout, c.RtpKeepAliveTimeout = o.Timeout, o.KeepAlive
 	c.TransportUDP, c.DisableAudio, c.Headers = o.TransportUDP, o.DisableAudio, o.Headers
 	if err = c.Options(); err != nil {
@@ -294,5 +303,6 @@ func (r *ReconnectReader) open() error {
 	}
 	r.active.Store(c.snapshots)
 	r.base = r.next
+	r.firstSync = o.SyncAV && r.next > 0
 	return nil
 }

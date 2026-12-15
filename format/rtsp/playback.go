@@ -19,9 +19,14 @@ const maxPendingRequests = 32
 // until ReadPacket drains media. Retry ReadResponse after making space.
 var ErrMediaQueueFull = errors.New("rtsp: media queue full; read packets before retrying ReadResponse")
 
+type routedReply struct {
+	response Response
+	queued   int // TCP blocks preceding the reply on the wire
+}
+
 type pendingRequest struct {
 	seq     uint
-	reply   chan Response
+	reply   chan routedReply
 	waiting bool
 }
 
@@ -43,7 +48,7 @@ func (p *playback) register(seq uint) error {
 	if len(p.pending) >= maxPendingRequests {
 		return fmt.Errorf("rtsp: too many outstanding requests")
 	}
-	p.pending = append(p.pending, &pendingRequest{seq: seq, reply: make(chan Response, 1)})
+	p.pending = append(p.pending, &pendingRequest{seq: seq, reply: make(chan routedReply, 1)})
 	return nil
 }
 
@@ -71,7 +76,7 @@ func (p *playback) route(res Response) {
 	for _, r := range p.pending {
 		if r.seq == seq {
 			select {
-			case r.reply <- res:
+			case r.reply <- routedReply{res, len(p.blocks)}:
 			default:
 			}
 			return
@@ -82,6 +87,20 @@ func (p *playback) route(res Response) {
 // ReadResponse claims the oldest unclaimed command. A repeated PLAY
 // waits for its own sequence even if earlier commands are outstanding.
 func (p *playback) response(seq uint, deadline time.Time) (Response, error) {
+	return p.waitResponse(seq, deadline, false)
+}
+
+func (p *playback) waitResponse(seq uint, deadline time.Time, restart bool) (Response, error) {
+	// In SyncAV mode PLAY is serialized with ReadPacket, so the exact
+	// pre-reply prefix remains queued even if the reader has run ahead.
+	accept := func(r routedReply) (Response, error) {
+		if restart && r.response.StatusCode >= 200 && r.response.StatusCode < 300 {
+			for range r.queued {
+				<-p.blocks
+			}
+		}
+		return r.response, nil
+	}
 	p.mu.Lock()
 	var target *pendingRequest
 	for _, r := range p.pending {
@@ -109,12 +128,12 @@ func (p *playback) response(seq uint, deadline time.Time) (Response, error) {
 	defer timer.Stop()
 	select {
 	case res := <-target.reply:
-		return res, nil
+		return accept(res)
 	case <-p.full:
 		// A reply already buffered before the queue filled takes precedence.
 		select {
 		case res := <-target.reply:
-			return res, nil
+			return accept(res)
 		default:
 		}
 		if seq == 0 {
@@ -128,7 +147,7 @@ func (p *playback) response(seq uint, deadline time.Time) (Response, error) {
 		// A peer may close immediately after its final response.
 		select {
 		case res := <-target.reply:
-			return res, nil
+			return accept(res)
 		default:
 			return Response{}, p.err
 		}
