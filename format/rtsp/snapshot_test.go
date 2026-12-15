@@ -314,3 +314,64 @@ func TestSnapshotAmbiguousNeighbor(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestSnapshotBareQueryCompetitor(t *testing.T) {
+	const base = "rtsp://cam/t?id=a"
+	for _, prefix := range []string{";seq=8", ";rtptime=8", ";seq=0;rtptime=0", ";rtptime=0;seq=", ";seq=0;rtptime=", ";rtptime=8;seq=0", ";seq=;rtptime=0", ";rtptime=;seq=0"} {
+		for _, suffix := range []string{",x", ",x,y", ",x;z=1", ",url=rtsp://cam/x"} {
+			long := base + prefix + suffix
+			for _, fields := range []string{"", ";seq=", ";rtptime=", ";seq=0", ";rtptime=0", ";"} {
+				for _, neighbor := range []string{",broken,", ",,", ",seq=3;rtptime=4,", ",url=;seq=9,", ","} {
+					checkQueryCompetitor(t, base, long, fields+neighbor)
+				}
+			}
+		}
+	}
+}
+
+// Neither competing URL may claim metadata. The independent track must
+// keep exactly its own zero value in either SETUP order.
+func checkQueryCompetitor(t *testing.T, short, long, trailer string) {
+	t.Helper()
+	const independent = "rtsp://cam/b"
+	for _, zero := range []string{"rtptime", "seq"} {
+		header := "url=" + long + trailer + "url=" + independent + ";" + zero + "=0"
+		want := [3]TrackSnapshot{{}, {}, {HasSeq: zero == "seq", HasRTPTime: zero == "rtptime"}}
+		for _, uris := range [][]string{{short, long, independent}, {long, short, independent}} {
+			c := Client{setupURIs: uris}
+			var got [3]TrackSnapshot
+			c.readRTPInfo([]string{header}, got[:])
+			if got != want {
+				t.Errorf("%q with %v: got %+v", header, uris, got)
+			}
+		}
+	}
+}
+
+func TestSnapshotUniqueQueryFields(t *testing.T) {
+	const base = "rtsp://cam/t?id=a"
+	for _, tc := range []struct {
+		suffix, entry string
+		want          [2]TrackSnapshot
+	}{
+		{",x", ",x;seq=0;rtptime=", [2]TrackSnapshot{{}, {HasSeq: true}}},
+		{";x", ";x;seq=;rtptime=0", [2]TrackSnapshot{{}, {HasRTPTime: true}}},
+		{";seq=0,x", ";seq=0,xy", [2]TrackSnapshot{{HasSeq: true}, {}}},
+		{";rtptime=0,x", ";rtptime=0,x%2Cy", [2]TrackSnapshot{{HasRTPTime: true}, {}}},
+	} {
+		header := "url=" + base + tc.entry + ",broken"
+		for _, reverse := range []bool{false, true} {
+			c := Client{setupURIs: []string{base, base + tc.suffix}}
+			want := tc.want
+			if reverse {
+				c.setupURIs[0], c.setupURIs[1] = c.setupURIs[1], c.setupURIs[0]
+				want[0], want[1] = want[1], want[0]
+			}
+			var got [2]TrackSnapshot
+			c.readRTPInfo([]string{header}, got[:])
+			if got != want {
+				t.Errorf("%q with %v: got %+v, want %+v", header, c.setupURIs, got, want)
+			}
+		}
+	}
+}

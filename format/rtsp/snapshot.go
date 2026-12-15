@@ -185,15 +185,25 @@ func matchRTPInfo(tail string, targets []trackTarget) (int, TrackSnapshot, strin
 	index := -1
 	var track TrackSnapshot
 	matched := false
+	longest, selected := 0, 0
 	for _, target := range targets {
 		fields, ok := strings.CutPrefix(tail, target.tail)
 		if !ok {
 			continue
 		}
 		fields, rest, comma := strings.Cut(strings.TrimSpace(fields), ",")
-		// With no fields, a comma could still belong to a longer SETUP
-		// query. Once fields start, the following entry need not be valid
-		// for this one to count. Still check competing full URLs below.
+		// Even a bare target before a malformed entry rules out using
+		// part of its query as metadata for a shorter URL. Remember the
+		// full boundary independently of which target we visit first.
+		if fields != "" && fields[0] != ';' {
+			continue
+		}
+		longest = max(longest, len(target.tail))
+		if len(rest) < len(next) {
+			next = rest
+		}
+		// A bare prefix before a literal comma in a longer query
+		// contributes no fields and must not hide that longer match.
 		if comma && fields == "" {
 			name, _, found := strings.Cut(rest, "=")
 			if !found || !strings.EqualFold(strings.TrimSpace(name), "url") {
@@ -204,14 +214,15 @@ func matchRTPInfo(tail string, targets []trackTarget) (int, TrackSnapshot, strin
 		if !valid {
 			continue
 		}
-		if !matched || len(rest) < len(next) {
-			next = rest
-		}
 		if matched {
 			index = -1
 			continue
 		}
 		index, track, matched = target.index, value, true
+		selected = len(target.tail)
+	}
+	if selected < longest {
+		return -1, TrackSnapshot{}, next
 	}
 	return index, track, next
 }
@@ -221,9 +232,6 @@ func parseRTPInfoFields(fields string) (TrackSnapshot, bool) {
 	var track TrackSnapshot
 	if fields == "" {
 		return track, true
-	}
-	if fields[0] != ';' {
-		return track, false
 	}
 	var haveSeq, haveTime bool
 	for field := range strings.SplitSeq(fields[1:], ";") {
