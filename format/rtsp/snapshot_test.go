@@ -280,3 +280,37 @@ func TestSnapshotQueryExact(t *testing.T) {
 		}
 	}
 }
+
+func TestSnapshotMalformedNeighbor(t *testing.T) {
+	const a = "url=rtsp://cam/a;seq=0"
+	const b = "url=rtsp://cam/b;rtptime=0"
+	for _, header := range []string{
+		a + ",seq=3," + b,
+		b + ",rtptime=3," + a,
+		a + ",broken,seq=3;rtptime=7," + b,
+		b + ",,url=;seq=3," + a,
+	} {
+		for _, reverse := range []bool{false, true} {
+			c := Client{setupURIs: []string{"rtsp://cam/a", "rtsp://cam/b"}}
+			want := [2]TrackSnapshot{{HasSeq: true}, {HasRTPTime: true}}
+			if reverse {
+				c.setupURIs[0], c.setupURIs[1] = c.setupURIs[1], c.setupURIs[0]
+				want[0], want[1] = want[1], want[0]
+			}
+			var got [2]TrackSnapshot
+			c.readRTPInfo([]string{header}, got[:])
+			if got != want {
+				t.Errorf("%q with %v: got %+v, want %+v", header, c.setupURIs, got, want)
+			}
+		}
+	}
+}
+
+func TestSnapshotAmbiguousNeighbor(t *testing.T) {
+	c := Client{setupURIs: []string{"rtsp://cam/a", "rtsp://cam/a;seq=0,seq=3", "rtsp://cam/b"}}
+	var got [3]TrackSnapshot
+	c.readRTPInfo([]string{"url=rtsp://cam/a;seq=0,seq=3;rtptime=4,url=rtsp://cam/b;rtptime=0"}, got[:])
+	if got != ([3]TrackSnapshot{{}, {}, {HasRTPTime: true}}) {
+		t.Fatal(got)
+	}
+}

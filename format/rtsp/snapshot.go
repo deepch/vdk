@@ -191,7 +191,10 @@ func matchRTPInfo(tail string, targets []trackTarget) (int, TrackSnapshot, strin
 			continue
 		}
 		fields, rest, comma := strings.Cut(strings.TrimSpace(fields), ",")
-		if comma {
+		// With no fields, a comma could still belong to a longer SETUP
+		// query. Once fields start, the following entry need not be valid
+		// for this one to count. Still check competing full URLs below.
+		if comma && fields == "" {
 			name, _, found := strings.Cut(rest, "=")
 			if !found || !strings.EqualFold(strings.TrimSpace(name), "url") {
 				continue
