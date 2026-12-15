@@ -27,6 +27,7 @@ type Stream struct {
 
 	// MPEG-TS payload (RFC 2250): demuxes the H.264 video out of it
 	mp2t *ts.Demuxer
+	pes  *timedMP2T
 
 	// 1<<32|SSRC of the last RTP packet, 0 before the first one; shared by
 	// the copies HandleCodecDataChange makes
@@ -56,8 +57,9 @@ type Stream struct {
 	extTS  int64
 }
 
-// frame is one depacketized media frame with its RTP timestamp.
+// frame owns its RTP timestamp or its original MP2T PES timestamps.
 type frame struct {
+	pes      *pesStamp
 	data     []byte
 	ts       uint32
 	key      bool
@@ -82,6 +84,10 @@ func (self *Stream) time(ts uint32) time.Duration {
 
 // flushAU queues the access unit being assembled as one AVCC packet.
 func (self *Stream) flushAU() {
+	self.flushTimedAU(nil)
+}
+
+func (self *Stream) flushTimedAU(stamp *pesStamp) {
 	if len(self.au) == 0 {
 		return
 	}
@@ -95,7 +101,7 @@ func (self *Stream) flushAU() {
 		b = append(b, byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
 		b = append(b, nalu...)
 	}
-	self.out = append(self.out, frame{data: b, ts: self.auTS, key: self.auKey})
+	self.out = append(self.out, frame{data: b, ts: self.auTS, key: self.auKey, pes: stamp})
 	self.au = self.au[:0]
 	self.auKey = false
 }

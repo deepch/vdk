@@ -47,6 +47,10 @@ const (
 )
 
 type Client struct {
+	// MP2TDecodeTime preserves PES decode time and signed composition offsets.
+	// Set before Describe. Requires one AUD-led H.264 AU per PES. See MP2T.md.
+	MP2TDecodeTime bool
+
 	DebugRtsp    bool
 	DebugRtp     bool
 	DisableAudio bool
@@ -1079,7 +1083,7 @@ func (self *Stream) timeScale() int {
 }
 
 func (self *Stream) makeCodecData() (err error) {
-	if self.Sdp.MP2T && self.mp2t == nil {
+	if self.Sdp.MP2T && self.mp2t == nil && self.pes == nil {
 		// The SPS and PPS come in band.
 		self.useMP2T()
 		return
@@ -1485,6 +1489,9 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 	*/
 	//payloadType := packet[1]&0x7f
 
+	if self.pes != nil {
+		return self.handleTimedMP2T(binary.BigEndian.Uint16(packet[2:]), binary.BigEndian.Uint32(packet[8:]), payload)
+	}
 	if self.mp2t != nil {
 		return self.handleMP2TPayload(payload)
 	}
@@ -1705,8 +1712,12 @@ func (self *Client) popPacket(i int) (pkt av.Packet, ok bool) {
 		Data:       f.data,
 		IsKeyFrame: f.key,
 		Idx:        int8(self.setupMap[i]),
-		Time:       stream.time(f.ts),
 		Duration:   f.duration,
+	}
+	if f.pes != nil {
+		pkt.Time, pkt.CompositionTime = stream.pes.clock.times(*f.pes)
+	} else {
+		pkt.Time = stream.time(f.ts)
 	}
 	if self.DebugRtp {
 		fmt.Println("rtp: pktout", pkt.Idx, pkt.Time, len(pkt.Data))

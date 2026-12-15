@@ -43,6 +43,8 @@ type ReconnectOptions struct {
 // ReconnectReader implements av.DemuxCloser. Close or cancel the parent
 // context to interrupt a blocked operation. Terminal errors are sticky.
 type ReconnectReader struct {
+	mp2tDecodeTime bool
+
 	ctx        context.Context
 	cancel     context.CancelFunc
 	closed     chan struct{}
@@ -220,6 +222,14 @@ func retryTransport(err error) bool {
 		errors.Is(err, os.ErrDeadlineExceeded) || errors.As(err, &op) || errors.As(err, &timeout)
 }
 
+// EnableMP2TDecodeTime enables Client.MP2TDecodeTime on each connection.
+// Call before the first Streams or ReadPacket.
+func (r *ReconnectReader) EnableMP2TDecodeTime() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.mp2tDecodeTime = true
+}
+
 func (r *ReconnectReader) open() error {
 	o := r.opts
 	c, err := dialContext(r.ctx, r.uri, o.Timeout, o.TLSConfig)
@@ -228,6 +238,7 @@ func (r *ReconnectReader) open() error {
 	}
 	r.client = c
 	c.reconnect = true
+	c.MP2TDecodeTime = r.mp2tDecodeTime
 	c.RtspTimeout, c.RtpKeepAliveTimeout = o.Timeout, o.KeepAlive
 	c.TransportUDP, c.DisableAudio, c.Headers = o.TransportUDP, o.DisableAudio, o.Headers
 	if err = c.Options(); err != nil {

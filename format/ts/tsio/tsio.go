@@ -399,11 +399,14 @@ func TimeToTs(tm time.Duration) (v uint64) {
 	return
 }
 
-func TsToTime(v uint64) (tm time.Duration) {
+// TsToTicks extracts a raw 33-bit PTS or DTS without rounding.
+func TsToTicks(v uint64) int64 {
 	// 0010	PTS 32..30 1	PTS 29..15 1 PTS 14..00 1
-	ts := (((v >> 33) & 0x7) << 30) | (((v >> 17) & 0x7fff) << 15) | ((v >> 1) & 0x7fff)
-	tm = ticksToDuration(int64(ts), PTS_HZ)
-	return
+	return int64((((v >> 33) & 0x7) << 30) | (((v >> 17) & 0x7fff) << 15) | ((v >> 1) & 0x7fff))
+}
+
+func TsToTime(v uint64) time.Duration {
+	return ticksToDuration(TsToTicks(v), PTS_HZ)
 }
 
 // durationToTicks converts without overflowing int64: tm*27MHz overflows
