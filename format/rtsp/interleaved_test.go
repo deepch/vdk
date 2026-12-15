@@ -22,6 +22,7 @@ func (c *channelConn) Write(p []byte) (int, error) { return c.writes.Write(p) }
 func channelClient(transports ...string) (*Client, *bytes.Buffer, *bytes.Buffer) {
 	c := testClient()
 	c.stage = stageDescribeDone
+	c.setupBase, _ = setupBaseURL("rtsp://cam/live", nil)
 	conn := &channelConn{}
 	c.conn = &connWithTimeout{Conn: conn}
 	var in bytes.Buffer

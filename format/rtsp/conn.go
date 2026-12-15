@@ -21,6 +21,7 @@ type connWithTimeout struct {
 	// Client copies point at the same connection. Never hold sessionMu for I/O.
 	sessionMu      sync.Mutex
 	session        string
+	aggregateURI   string
 	sessionTimeout time.Duration
 	sessionFrozen  bool
 

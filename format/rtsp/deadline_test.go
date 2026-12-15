@@ -73,6 +73,7 @@ func TestCommandBudget(t *testing.T) {
 				case "setup":
 					c.stage = stageDescribeDone
 					c.streams = testClient().streams
+					c.setupBase, _ = setupBaseURL(c.requestUri, nil)
 					err = c.Setup([]int{0})
 				case "read":
 					_, err = c.ReadResponse()
