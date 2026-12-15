@@ -33,7 +33,14 @@ type Media struct {
 	MP2T               bool // MPEG-TS payload (RFC 2250)
 }
 
-func Parse(content string) (sess Session, medias []Media) {
+func Parse(content string) (Session, []Media) {
+	sess, medias, _ := ParseWithControl(content)
+	return sess, medias
+}
+
+// ParseWithControl also returns the session-level a=control, distinct from u=.
+func ParseWithControl(content string) (sess Session, medias []Media, control string) {
+	inSession := true
 	var media *Media
 	for _, line := range strings.Split(content, "\n") {
 		kind, value, ok := strings.Cut(strings.TrimSpace(line), "=")
@@ -44,6 +51,7 @@ func Parse(content string) (sess Session, medias []Media) {
 		case "u":
 			sess.Uri = value
 		case "m":
+			inSession = false
 			media = nil
 			fields := strings.Fields(value)
 			if len(fields) < 4 || (fields[0] != "audio" && fields[0] != "video") {
@@ -63,14 +71,17 @@ func Parse(content string) (sess Session, medias []Media) {
 				media.Type = av.PCM_ALAW
 			}
 		case "a":
-			if media == nil {
-				continue
-			}
 			key, val, ok := strings.Cut(value, ":")
 			if !ok {
 				continue
 			}
 			val = strings.TrimSpace(val)
+			if inSession && key == "control" {
+				control = val
+			}
+			if media == nil {
+				continue
+			}
 			switch key {
 			case "control":
 				media.Control = val

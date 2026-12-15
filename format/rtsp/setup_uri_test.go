@@ -64,7 +64,7 @@ func (r *setupRecorder) RemoteAddr() net.Addr {
 }
 
 func TestSetupControlURIRetry461(t *testing.T) {
-	const body = "v=0\r\nm=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=control:a\r\n"
+	const body = "v=0\r\na=control:all\r\nm=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=control:a\r\n"
 	responses := fmt.Sprintf("RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Base: rtsp://media/base/\r\nContent-Length: %d\r\n\r\n%s", len(body), body) +
 		"RTSP/1.0 461 Unsupported Transport\r\nCSeq: 2\r\n\r\n" +
 		"RTSP/1.0 200 OK\r\nCSeq: 3\r\n\r\n"

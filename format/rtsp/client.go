@@ -700,18 +700,10 @@ func (self *Client) Setup(idx []int) (err error) {
 	for i, si := range idx {
 		self.setupMap[si] = i
 
-		control := self.streams[si].Sdp.Control
-		ref, parseErr := url.Parse(control)
-		if parseErr != nil {
-			return fmt.Errorf("rtsp: invalid control URI: %w", parseErr)
-		}
-		uri := control
-		if ref.User != nil {
-			ref.User = nil
-			uri = ref.String()
-		}
-		if !ref.IsAbs() {
-			uri = self.setupBase.resolve(ref)
+		var uri string
+		uri, err = self.setupBase.resolve(self.streams[si].Sdp.Control)
+		if err != nil {
+			return err
 		}
 		// The 461 transport fallback shares this track's single 401 retry.
 		deadline := operationDeadline(self.RtspTimeout)
@@ -915,7 +907,7 @@ type controlBase struct {
 	fallback bool
 }
 
-// setupBaseURL resolves DESCRIBE metadata without changing the session URI.
+// setupBaseURL resolves DESCRIBE metadata without changing the request URI.
 func setupBaseURL(request string, headers textproto.MIMEHeader) (controlBase, error) {
 	base, err := url.Parse(request)
 	if err != nil {
@@ -940,7 +932,14 @@ func setupBaseURL(request string, headers textproto.MIMEHeader) (controlBase, er
 	return controlBase{uri: *base, fallback: true}, nil
 }
 
-func (b controlBase) resolve(ref *url.URL) string {
+func (b controlBase) resolve(control string) (string, error) {
+	if control == "*" {
+		control = ""
+	}
+	ref, err := url.Parse(control)
+	if err != nil {
+		return "", fmt.Errorf("rtsp: invalid control URI: %w", err)
+	}
 	base := b.uri
 	// Historically a track under /live is requested as /live/track.
 	if b.fallback && ref.Path != "" && !strings.HasSuffix(base.EscapedPath(), "/") {
@@ -949,7 +948,14 @@ func (b controlBase) resolve(ref *url.URL) string {
 		}
 		base.Path += "/"
 	}
-	return base.ResolveReference(ref).String()
+	if !ref.IsAbs() {
+		ref = base.ResolveReference(ref)
+	}
+	if ref.Hostname() == "" || (ref.Scheme != "rtsp" && ref.Scheme != "rtsps") {
+		return "", errors.New("rtsp: invalid control URI scheme or host")
+	}
+	ref.User = nil
+	return ref.String(), nil
 }
 
 func (self *Client) Describe() (streams []sdp.Media, err error) {
@@ -957,7 +963,7 @@ func (self *Client) Describe() (streams []sdp.Media, err error) {
 	if err != nil {
 		return nil, err
 	}
-	self.setupBase, err = setupBaseURL(self.requestUri, res.Headers)
+	base, err := setupBaseURL(self.requestUri, res.Headers)
 	if err != nil {
 		return
 	}
@@ -967,7 +973,19 @@ func (self *Client) Describe() (streams []sdp.Media, err error) {
 		fmt.Println("<", body)
 	}
 
-	_, medias := sdp.Parse(body)
+	_, medias, control := sdp.ParseWithControl(body)
+	aggregate := self.requestUri
+	if control != "" {
+		// Only media controls use the legacy directory fallback.
+		aggregate, err = (controlBase{uri: base.uri}).resolve(control)
+		if err != nil {
+			return nil, err
+		}
+	}
+	self.setupBase = base
+	self.conn.sessionMu.Lock()
+	self.conn.aggregateURI = aggregate
+	self.conn.sessionMu.Unlock()
 
 	self.streams = []*Stream{}
 	for _, media := range medias {
@@ -1499,12 +1517,15 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 
 func (self *Client) Play() (err error) {
 	deadline := operationDeadline(self.RtspTimeout)
+	self.conn.sessionMu.Lock()
+	id, uri := self.sessionTargetLocked()
+	self.conn.sessionMu.Unlock()
 	req := Request{
 		Method: "PLAY",
-		Uri:    self.requestUri,
+		Uri:    uri,
 	}
 	req.Header = append(req.Header, "Range: npt=0.000-")
-	req.Header = append(req.Header, "Session: "+self.sessionID())
+	req.Header = append(req.Header, "Session: "+id)
 	// A repeated PLAY uses the existing response router. Only initial
 	// attempts can leave rejected datagrams to discard on a retry.
 	initial := self.conn.playback.Load() == nil
@@ -1531,7 +1552,7 @@ func (self *Client) Play() (err error) {
 		if err != nil {
 			return err
 		}
-		if res.StatusCode != 401 || attempt != 0 || self.handle401(&res) != nil {
+		if res.StatusCode != 401 || attempt != 0 || !self.sameOrigin(req.Uri) || self.handle401(&res) != nil {
 			return &StatusError{Method: req.Method, StatusCode: res.StatusCode}
 		}
 		if initial && self.udp != nil {

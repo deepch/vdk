@@ -21,7 +21,7 @@ func (self *Client) teardown(closing bool) error {
 	// Snapshot the session and exclude later PLAY reader registrations in
 	// one critical section. An explicit sessionless Teardown stays a no-op.
 	c.sessionMu.Lock()
-	id := c.session
+	id, uri := self.sessionTargetLocked()
 	if closing || id != "" {
 		c.stopping.Store(true)
 	}
@@ -60,7 +60,7 @@ func (self *Client) teardown(closing bool) error {
 		}
 		_, c.teardownErr = self.writeRequestLocked(Request{
 			Method: "TEARDOWN",
-			Uri:    self.requestUri,
+			Uri:    uri,
 			Header: []string{"Session: " + id},
 		}, c.shutdownDeadline, finalRequest)
 	})

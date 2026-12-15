@@ -7,6 +7,15 @@ import (
 	"time"
 )
 
+// sessionTargetLocked snapshots the pair under conn.sessionMu.
+func (c *Client) sessionTargetLocked() (id, uri string) {
+	uri = c.conn.aggregateURI
+	if uri == "" {
+		uri = c.requestUri
+	}
+	return c.conn.session, uri
+}
+
 func (c *Client) sessionID() string {
 	if c.conn == nil {
 		return ""
