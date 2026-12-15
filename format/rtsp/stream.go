@@ -36,6 +36,7 @@ type Stream struct {
 	unsupported  bool
 	aacConfigErr error
 	aacDuration  time.Duration // one complete AU, independent of AU-Index-delta
+	aacStep      uint32        // exact RTP ticks per AU, zero if unknown
 	aacPartial   aacFragmentState
 
 	// H.264/H.265 access unit being assembled: every slice NAL unit of one

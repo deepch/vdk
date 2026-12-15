@@ -74,12 +74,16 @@ func (s *Stream) handleAACPayload(ts uint32, seq uint16, ssrc uint32, marker boo
 		return fmt.Errorf("rtp: AAC AU sizes total %d, payload has %d bytes", total, len(data))
 	}
 
+	step := s.aacStep
+	if step == 0 || duration == 0 {
+		step = 1024 // Preserve the legacy timestamp spacing when timing is unknown.
+	}
 	for i := 0; i < len(headers); i += 2 {
 		h := binary.BigEndian.Uint16(headers[i:])
 		// The RTP timestamp belongs to the first AU regardless of its index.
 		// Later headers encode the number of skipped AUs as AU-Index-delta.
 		if i != 0 {
-			ts += (1 + uint32(h&7)) * 1024
+			ts += (1 + uint32(h&7)) * step
 		}
 		size := int(h >> 3)
 		s.out = append(s.out, frame{data: append([]byte(nil), data[:size]...), ts: ts, duration: duration})

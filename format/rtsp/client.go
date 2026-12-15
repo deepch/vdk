@@ -1006,7 +1006,7 @@ func (self *Client) Describe() (streams []sdp.Media, err error) {
 			fmt.Println("rtsp: makeCodecData error", err)
 		}
 		if media.Type == av.AAC && err == nil {
-			stream.aacDuration = aacDuration(media, ticks[i])
+			stream.aacDuration, stream.aacStep = aacTiming(media, ticks[i])
 		}
 		if media.Type == av.AAC && err != nil {
 			stream.aacConfigErr = err

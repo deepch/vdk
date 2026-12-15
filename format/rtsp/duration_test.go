@@ -56,11 +56,11 @@ func TestAACDuration(t *testing.T) {
 		{"2990", "; ConstantDuration = 2048", 2 * 1024 * time.Second / 48000},
 	} {
 		_, m, _, ticks := sdp.ParseWithDurations("m=audio 0 RTP/AVP 97 98\na=fmtp:98 constantDuration=99\na=fmtp:97 config=" + tt.config + tt.params + "\na=rtpmap:97 MPEG4-GENERIC/48000/2")
-		if got := aacDuration(m[0], ticks[0]); got != tt.want {
+		if got, _ := aacTiming(m[0], ticks[0]); got != tt.want {
 			t.Errorf("%+v got %v", tt, got)
 		}
 	}
-	if aacDuration(sdp.Media{}, 1024) != 0 {
+	if d, step := aacTiming(sdp.Media{}, 1024); d != 0 || step != 0 {
 		t.Fatal("missing clock")
 	}
 }
@@ -94,5 +94,38 @@ func TestDurationWrongPayloadType(t *testing.T) {
 	}
 	if len(s.out) != 1 || s.out[0].duration != 0 {
 		t.Fatal(s.out)
+	}
+}
+
+func TestAACAggregateTiming(t *testing.T) {
+	for _, tt := range []struct {
+		params   string
+		step     uint32
+		duration time.Duration
+	}{
+		{"config=1194", 960, 20 * time.Millisecond},
+		{"config=1190", 1024, 1024 * time.Second / 48000},
+		{"config=2990;constantDuration=960", 960, 20 * time.Millisecond},
+		{"config=1190;constantDuration=1024", 1024, 1024 * time.Second / 48000},
+		{"config=1194;constantDuration=1024", 1024, 0},
+		{"config=1194;sizeLength=bad", 1024, 0},
+		{"config=2990", 1024, 0},
+	} {
+		_, m, _, ticks := sdp.ParseWithDurations("m=audio 0 RTP/AVP 97\na=rtpmap:97 MPEG4-GENERIC/48000/2\na=fmtp:97 " + tt.params)
+		s := &Stream{Sdp: m[0]}
+		s.aacDuration, s.aacStep = aacTiming(s.Sdp, ticks[0])
+		c := Client{streams: []*Stream{s}, setupMap: []int{0}}
+		// First index 5 doesn't shift the base. Skip two AUs, then none.
+		rtp := block(0, 97, true, 65535, 0xfffffe00, []byte{0, 48, 0, 13, 0, 10, 0, 8, 1, 2, 3})[4:]
+		if err := s.handleRtpPacket(rtp); err != nil {
+			t.Fatal(err)
+		}
+		for i, index := range []uint32{0, 3, 4} {
+			p, ok := c.popPacket(0)
+			want := time.Duration(index*tt.step) * time.Second / 48000
+			if !ok || p.Time != want || p.Duration != tt.duration || p.CompositionTime != 0 || len(p.Data) != 1 || p.Data[0] != byte(i+1) {
+				t.Fatalf("%s AU %d: %+v want time %v duration %v", tt.params, i, p, want, tt.duration)
+			}
+		}
 	}
 }

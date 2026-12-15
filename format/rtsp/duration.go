@@ -28,11 +28,14 @@ func (s *Stream) audioDuration(pt byte, data []byte) time.Duration {
 	return 0
 }
 
-func aacDuration(m sdp.Media, ticks int64) time.Duration {
+// Keep the exact RTP step separately: converting a truncated duration
+// back to ticks loses a sample at common rates such as 48 kHz.
+func aacTiming(m sdp.Media, ticks int64) (time.Duration, uint32) {
 	if ticks < 0 {
-		return 0
+		return 0, 0
 	}
 	var asc time.Duration
+	var step uint32
 	// Only a complete, simple AAC-LC GASpecificConfig. The general
 	// MPEG4AudioConfig parser stops before frameLengthFlag (960 vs 1024).
 	if len(m.Config) == 2 && m.Config[1]&3 == 0 {
@@ -43,17 +46,23 @@ func aacDuration(m sdp.Media, ticks int64) time.Duration {
 				samples = 960
 			}
 			asc = time.Duration(samples) * time.Second / time.Duration(c.SampleRate)
+			if m.TimeScale > 0 && int64(m.TimeScale) <= 1<<32-1 {
+				n := int64(samples) * int64(m.TimeScale)
+				if n%int64(c.SampleRate) == 0 {
+					step = uint32(n / int64(c.SampleRate))
+				}
+			}
 		}
 	}
 	if ticks == 0 {
-		return asc
+		return asc, step
 	}
-	if m.TimeScale <= 0 {
-		return 0
+	if m.TimeScale <= 0 || int64(m.TimeScale) > 1<<32-1 {
+		return 0, 0
 	}
 	d := time.Duration(ticks) * time.Second / time.Duration(m.TimeScale)
-	if asc != 0 && asc != d {
-		return 0
+	if asc != 0 && int64(step) != ticks {
+		return 0, 0
 	}
-	return d
+	return d, uint32(ticks)
 }
