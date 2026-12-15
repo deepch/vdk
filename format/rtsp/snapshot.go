@@ -129,25 +129,43 @@ func (c *Client) trackKey(raw string) string {
 	return u.String()
 }
 
+// A comma or semicolon in a query is literal until the entire SETUP
+// target has been matched. Keep that suffix byte-exact, including escapes.
+func (c *Client) trackParts(raw string) (key, tail string) {
+	if i := strings.IndexAny(raw, ",;"); i >= 0 {
+		raw, tail = raw[:i], raw[i:]
+	}
+	return c.trackKey(strings.TrimSpace(raw)), tail
+}
+
+type trackTarget struct {
+	tail  string
+	index int
+}
+
 func (c *Client) readRTPInfo(headers []string, tracks []TrackSnapshot) {
 	if len(headers) == 0 {
 		return
 	}
-	indexes := make(map[string]int, len(tracks))
+	targets := make(map[string][]trackTarget, len(tracks))
 	for i, uri := range c.setupURIs {
-		key := c.trackKey(uri)
-		if _, exists := indexes[key]; exists || key == "" {
-			indexes[key] = -1
-		} else {
-			indexes[key] = i
+		key, tail := c.trackParts(uri)
+		if key != "" {
+			targets[key] = append(targets[key], trackTarget{tail, i})
 		}
 	}
 	seen := make([]bool, len(tracks))
 	for _, header := range headers {
-		for entry := range strings.SplitSeq(header, ",") {
-			raw, track := parseRTPInfoEntry(entry)
-			i, ok := indexes[c.trackKey(raw)]
-			if !ok || i < 0 {
+		for header != "" {
+			name, raw, ok := strings.Cut(header, "=")
+			if !ok || !strings.EqualFold(strings.TrimSpace(name), "url") {
+				_, header, _ = strings.Cut(header, ",")
+				continue
+			}
+			key, tail := c.trackParts(raw)
+			i, track, rest := matchRTPInfo(tail, targets[key])
+			header = rest
+			if i < 0 {
 				continue
 			}
 			if seen[i] {
@@ -159,20 +177,59 @@ func (c *Client) readRTPInfo(headers []string, tracks []TrackSnapshot) {
 	}
 }
 
-// Duplicate fields are ambiguous, including duplicates of a valid zero.
-func parseRTPInfoEntry(entry string) (string, TrackSnapshot) {
-	var raw string
+// Several targets can share a prefix. A suffix such as ";seq=8" could
+// be either part of a longer URL or metadata for a shorter one. Skip
+// all competing interpretations, including any embedded URL entries.
+func matchRTPInfo(tail string, targets []trackTarget) (int, TrackSnapshot, string) {
+	_, next, _ := strings.Cut(tail, ",")
+	index := -1
 	var track TrackSnapshot
-	var haveURL, haveSeq, haveTime bool
-	for field := range strings.SplitSeq(entry, ";") {
+	matched := false
+	for _, target := range targets {
+		fields, ok := strings.CutPrefix(tail, target.tail)
+		if !ok {
+			continue
+		}
+		fields, rest, comma := strings.Cut(strings.TrimSpace(fields), ",")
+		if comma {
+			name, _, found := strings.Cut(rest, "=")
+			if !found || !strings.EqualFold(strings.TrimSpace(name), "url") {
+				continue
+			}
+		}
+		value, valid := parseRTPInfoFields(fields)
+		if !valid {
+			continue
+		}
+		if !matched || len(rest) < len(next) {
+			next = rest
+		}
+		if matched {
+			index = -1
+			continue
+		}
+		index, track, matched = target.index, value, true
+	}
+	return index, track, next
+}
+
+// Duplicate fields are ambiguous, including duplicates of a valid zero.
+func parseRTPInfoFields(fields string) (TrackSnapshot, bool) {
+	var track TrackSnapshot
+	if fields == "" {
+		return track, true
+	}
+	if fields[0] != ';' {
+		return track, false
+	}
+	var haveSeq, haveTime bool
+	for field := range strings.SplitSeq(fields[1:], ";") {
 		name, value, _ := strings.Cut(field, "=")
 		value = strings.TrimSpace(value)
 		switch strings.ToLower(strings.TrimSpace(name)) {
-		case "url":
-			if haveURL {
-				return "", TrackSnapshot{}
-			}
-			raw, haveURL = value, true
+		default:
+			// An unknown suffix could be query data from another track.
+			return TrackSnapshot{}, false
 		case "seq":
 			if n, err := strconv.ParseUint(value, 10, 16); err == nil && !haveSeq {
 				track.Seq, track.HasSeq = uint16(n), true
@@ -189,5 +246,5 @@ func parseRTPInfoEntry(entry string) (string, TrackSnapshot) {
 			haveTime = true
 		}
 	}
-	return raw, track
+	return track, true
 }

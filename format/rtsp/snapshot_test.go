@@ -217,3 +217,66 @@ func TestSnapshotRoutedPlay(t *testing.T) {
 		t.Fatal(s)
 	}
 }
+
+func TestSnapshotQuerySeparators(t *testing.T) {
+	for _, suffix := range []string{",b", ";b=2", "%2Cb", "%3Bb=2", ",b;seq=77;rtptime=88", "%2Cb%3Bseq=77%3Brtptime=88"} {
+		t.Run(suffix, func(t *testing.T) {
+			short := "t?id=a"
+			long := short + suffix
+			body := handshakeSDP + "a=control:" + short + "\r\n" + strings.TrimPrefix(handshakeSDP, "v=0\r\n") + "a=control:" + long + "\r\n"
+			info := "RTP-Info: url=" + short + ";seq=3;rtptime=4, url=rtsp://cam/live/" + long + ";seq=0;rtptime=0\r\n"
+			c, _ := authClient(handshakeReply(200, "1", "", body), handshakeReply(200, "2", "", ""), handshakeReply(200, "3", "", ""), handshakeReply(200, "4", info, ""))
+			c.snapshots = new(snapshotStore)
+			if _, err := c.Describe(); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Setup([]int{1, 0}); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Play(); err != nil {
+				t.Fatal(err)
+			}
+			s, ok := c.Snapshot()
+			if !ok || len(s.Tracks) != 2 || s.Tracks[0] != (TrackSnapshot{HasSeq: true, HasRTPTime: true}) || s.Tracks[1] != (TrackSnapshot{Seq: 3, RTPTime: 4, HasSeq: true, HasRTPTime: true}) {
+				t.Fatal(s)
+			}
+		})
+	}
+}
+
+func TestSnapshotQueryFields(t *testing.T) {
+	const base = "rtsp://cam/t?id=a"
+	for _, tc := range []struct {
+		name  string
+		uris  []string
+		value string
+	}{
+		{"no metadata", []string{base + ";seq=8;rtptime=9"}, base + ";seq=8;rtptime=9"},
+		{"ambiguous", []string{base, base + ";seq=8"}, base + ";seq=8;rtptime=9"},
+		{"unknown extension", []string{base}, base + ";b=2;seq=8;rtptime=9"},
+		{"embedded URL", []string{base + ",url=rtsp://cam/b;seq=9", "rtsp://cam/b"}, base + ",url=rtsp://cam/b;seq=9"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Client{setupURIs: tc.uris}
+			tracks := make([]TrackSnapshot, len(tc.uris))
+			c.readRTPInfo([]string{"url=" + tc.value}, tracks)
+			for _, v := range tracks {
+				if v != (TrackSnapshot{}) {
+					t.Fatal(tracks)
+				}
+			}
+		})
+	}
+}
+
+func TestSnapshotQueryExact(t *testing.T) {
+	const base = "rtsp://cam/t?id=a"
+	for _, pair := range [][2]string{{",b", "%2Cb"}, {";b", "%3Bb"}, {";id=2", ";id=20"}, {",url=rtsp://cam/x;seq=5", ",url=rtsp://cam/x;seq=50"}} {
+		c := Client{setupURIs: []string{base + pair[0], base + pair[1]}}
+		tracks := make([]TrackSnapshot, 2)
+		c.readRTPInfo([]string{"url=" + c.setupURIs[1] + ";seq=0,url=" + c.setupURIs[0] + ";rtptime=0"}, tracks)
+		if tracks[0] != (TrackSnapshot{HasRTPTime: true}) || tracks[1] != (TrackSnapshot{HasSeq: true}) {
+			t.Errorf("%v: %v", pair, tracks)
+		}
+	}
+}
