@@ -15,6 +15,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -66,9 +67,11 @@ type Client struct {
 	reconnect bool
 	stage     int
 
-	setupIdx []int
-	setupMap []int
-	channels []channelPair // indexed by SDP stream, immutable after TCP SETUP
+	snapshots *snapshotStore // shared with codec-change copies
+	setupURIs []string       // actual SETUP targets in packet index order
+	setupIdx  []int
+	setupMap  []int
+	channels  []channelPair // indexed by SDP stream, immutable after TCP SETUP
 
 	dialTimeout time.Duration
 	tlsConfig   *tls.Config
@@ -175,6 +178,7 @@ func dialContext(ctx context.Context, uri string, timeout time.Duration, config 
 	}
 
 	self = &Client{
+		snapshots:       new(snapshotStore),
 		dialTimeout:     timeout,
 		tlsConfig:       config,
 		conn:            connt,
@@ -694,7 +698,9 @@ func (self *Client) Setup(idx []int) (err error) {
 	for i := range self.setupMap {
 		self.setupMap[i] = -1
 	}
-	self.setupIdx = idx
+	self.setupIdx = slices.Clone(idx)
+	self.setupURIs = nil
+	uris := make([]string, len(idx))
 	self.channels = make([]channelPair, len(self.streams))
 
 	for i, si := range idx {
@@ -719,8 +725,10 @@ func (self *Client) Setup(idx []int) (err error) {
 		if err != nil {
 			return
 		}
+		uris[i] = uri
 	}
 
+	self.setupURIs = uris
 	if self.stage == stageDescribeDone {
 		self.stage = stageSetupDone
 	}
@@ -798,7 +806,11 @@ func (self *Client) setupStream(si int, uri string, retried *bool, deadline time
 		return err
 	}
 	// Only an accepted transport can establish or update the session.
-	return self.handleResp(&res)
+	if err := self.handleResp(&res); err != nil {
+		return err
+	}
+	self.recordResponse("SETUP", res)
+	return nil
 }
 
 // waitSetup defers response side effects until transport validation.
@@ -1002,14 +1014,18 @@ func (self *Client) Describe() (streams []sdp.Media, err error) {
 		self.streams = append(self.streams, stream)
 		streams = append(streams, media)
 	}
+	self.setupURIs = nil
 	self.stage = stageDescribeDone
+	self.recordResponse("DESCRIBE", res)
 	return
 }
 
 func (self *Client) Options() error {
-	if _, err := self.handshake(Request{Method: "OPTIONS"}); err != nil {
+	res, err := self.handshake(Request{Method: "OPTIONS"})
+	if err != nil {
 		return err
 	}
+	self.recordResponse("OPTIONS", res)
 	if self.stage < stageOptionsDone {
 		self.stage = stageOptionsDone
 	}
@@ -1550,6 +1566,7 @@ func (self *Client) Play() (err error) {
 			return fmt.Errorf("rtsp: PLAY: %w", err)
 		}
 	}
+	var accepted Response
 	for attempt := 0; ; attempt++ {
 		seq, err := self.writeRequest(req, deadline)
 		if err != nil {
@@ -1557,6 +1574,7 @@ func (self *Client) Play() (err error) {
 		}
 		res, err := self.waitPlay(seq, deadline)
 		if err == nil && res.StatusCode >= 200 && res.StatusCode < 300 {
+			accepted = res
 			if err = self.acceptPlay(&res); err != nil {
 				return err
 			}
@@ -1578,6 +1596,7 @@ func (self *Client) Play() (err error) {
 		}
 	}
 	if !initial {
+		self.recordResponse("PLAY", accepted)
 		return nil
 	}
 	c := self.conn
@@ -1596,6 +1615,7 @@ func (self *Client) Play() (err error) {
 	} else {
 		self.stage = stageWaitCodecData
 	}
+	self.recordResponse("PLAY", accepted)
 	return
 }
 

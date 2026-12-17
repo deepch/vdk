@@ -78,6 +78,9 @@ func (c *Client) followRedirect(res Response, hops int, deadline time.Time) erro
 		// Custom headers may carry secrets under arbitrary names.
 		c.Headers = nil
 	}
+	if c.snapshots != nil {
+		c.snapshots.Store(nil)
+	}
 	c.conn, c.brconn = next.conn, next.brconn
 	c.url, c.requestUri = next.url, next.requestUri
 	c.tlsConfig = next.tlsConfig
