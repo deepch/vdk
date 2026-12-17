@@ -62,6 +62,9 @@ func (client *RTSPClient) RTPDemuxer(payloadRAW *[]byte) ([]*av.Packet, bool) {
 	ssrc := 1<<32 | uint64(binary.BigEndian.Uint32(content[12:16]))
 	switch int(content[1]) {
 	case client.videoID:
+		if client.videoCodec == av.H264 && !client.acceptH264Fragment(uint32(ssrc), content[client.offset:client.end]) {
+			return nil, false
+		}
 		client.videoSSRC.Store(ssrc)
 		return client.handleVideo(content)
 	case client.audioID:
@@ -69,6 +72,34 @@ func (client *RTSPClient) RTPDemuxer(payloadRAW *[]byte) ([]*av.Packet, bool) {
 		return client.handleAudio(content)
 	}
 	return nil, false
+}
+
+// A FU-A continuation belongs to the source that started the NAL. Reject
+// foreign fragments before updating the feedback SSRC or video clock.
+func (client *RTSPClient) acceptH264Fragment(ssrc uint32, nal []byte) bool {
+	if nal[0]&0x1f != 28 {
+		client.fuStarted = false
+		return true
+	}
+	if len(nal) < 3 {
+		return false
+	}
+	seq := uint16(client.sequenceNumber)
+	if nal[1]&0x80 != 0 {
+		client.fuSSRC = ssrc
+		client.fuTimestamp = client.timestamp
+	} else {
+		if !client.fuStarted || ssrc != client.fuSSRC {
+			return false
+		}
+		if seq != client.fuNextSeq || client.timestamp != client.fuTimestamp {
+			client.fuStarted = false
+			client.BufferRtpPacket.Reset()
+			return false
+		}
+	}
+	client.fuNextSeq = seq + 1
+	return true
 }
 
 func (client *RTSPClient) handleVideo(content []byte) ([]*av.Packet, bool) {
@@ -89,6 +120,9 @@ func (client *RTSPClient) handleVideo(content []byte) ([]*av.Packet, bool) {
 	client.PreSequenceNumber = client.sequenceNumber
 	if client.BufferRtpPacket.Len() > 4048576 {
 		client.Println("Big Buffer Flush")
+		if client.videoCodec == av.H264 {
+			client.fuStarted = false
+		}
 		client.BufferRtpPacket.Truncate(0)
 		client.BufferRtpPacket.Reset()
 	}
