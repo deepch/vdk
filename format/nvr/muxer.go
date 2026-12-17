@@ -33,6 +33,8 @@ const (
 )
 
 type Muxer struct {
+	hasVideo                                                                    bool
+	tracks                                                                      []trackTime
 	muxer                                                                       *mp4.Muxer
 	format                                                                      string
 	limit                                                                       int
@@ -102,6 +104,13 @@ func NewMuxer(serverID, streamName, channelName, streamID, channelID string, mpo
 
 func (m *Muxer) WriteHeader(streams []av.CodecData) (err error) {
 	m.gof.Streams = streams
+	m.hasVideo = false
+	for _, stream := range streams {
+		if stream.Type().IsVideo() {
+			m.hasVideo = true
+		}
+	}
+	m.tracks = make([]trackTime, len(streams))
 	if m.format == MP4 {
 		return m.OpenMP4()
 	}
@@ -113,51 +122,99 @@ func (m *Muxer) WritePacket(pkt av.Packet) (err error) {
 	if len(m.gof.Streams) == 0 {
 		return
 	}
-	if !m.started && pkt.IsKeyFrame {
-		m.started = true
+	if pkt.Idx < 0 || int(pkt.Idx) >= len(m.gof.Streams) {
+		return fmt.Errorf("nvr: invalid stream index %d", pkt.Idx)
 	}
-	if m.started {
-		switch m.format {
-		case MP4:
-			return m.writePacketMP4(pkt)
-		case NVR:
-			return m.writePacketNVR(pkt)
+	key := pkt.IsKeyFrame && m.gof.Streams[pkt.Idx].Type().IsVideo()
+	if !m.started && m.hasVideo && !key {
+		return nil
+	}
+
+	limit := time.Duration(m.limit) * time.Second
+	track := m.tracks[pkt.Idx]
+	if key && track.missingDuration {
+		// The next keyframe delimits the previous untimed video sample.
+		m.dur = max(m.dur, pkt.Time-m.pstart)
+	}
+	rotate := m.started && key && m.dur >= limit
+	if !m.hasVideo && m.started {
+		// Bound audio-only GOPs without splitting simultaneous AUs.
+		if m.format == NVR {
+			limit = time.Second
 		}
-	}
-
-	return
-}
-
-func (m *Muxer) writePacketMP4(pkt av.Packet) (err error) {
-	if pkt.IsKeyFrame && m.dur > time.Duration(m.limit)*time.Second {
-		m.pstart = pkt.Time
-		if err = m.OpenMP4(); err != nil {
-			return
+		elapsed := pkt.Time - m.pstart
+		if pkt.Time == m.pstart {
+			elapsed = track.elapsed
 		}
-		m.dur = 0
-
+		rotate = limit > 0 && elapsed >= limit
 	}
-	m.dur += pkt.Duration
-	m.pend = pkt.Time
-
-	return m.muxer.WritePacket(pkt)
-}
-
-func (m *Muxer) writePacketNVR(pkt av.Packet) (err error) {
-	if pkt.IsKeyFrame {
-		if len(m.gof.Packet) > 0 {
-			if err = m.writeGop(); err != nil {
-				return
+	switch m.format {
+	case MP4:
+		if rotate {
+			if err = m.OpenMP4(); err != nil {
+				return err
 			}
 		}
-		m.gof.Packet, m.dur = nil, 0
+		if err = m.muxer.WritePacket(pkt); err != nil {
+			return err
+		}
+	case NVR:
+		if (key || rotate) && len(m.gof.Packet) > 0 {
+			if err = m.flushGOP(); err != nil {
+				return err
+			}
+		}
+		m.gof.Packet = append(m.gof.Packet, pkt)
+	default:
+		return nil
 	}
-	if pkt.Idx == 0 {
-		m.dur += pkt.Duration
-	}
-	m.gof.Packet = append(m.gof.Packet, pkt)
+	m.recordTime(pkt)
+	return nil
+}
 
-	return
+type trackTime struct {
+	missingDuration bool
+	elapsed         time.Duration
+}
+
+func (m *Muxer) resetTime() {
+	clear(m.tracks)
+	m.started = false
+	m.pstart, m.pend, m.dur = 0, 0, 0
+}
+
+func (m *Muxer) recordTime(pkt av.Packet) {
+	if !m.started {
+		m.started = true
+		m.pstart, m.pend = pkt.Time, pkt.Time
+	}
+	m.pend = max(m.pend, pkt.Time)
+	d := pkt.Duration
+	if d <= 0 {
+		if audio, ok := m.gof.Streams[pkt.Idx].(av.AudioCodecData); ok && audio.SampleRate() > 0 {
+			if duration, err := audio.PacketDuration(pkt.Data); err == nil {
+				d = duration
+			}
+		}
+	}
+	// Use the segment origin so late starts and pauses count on every track.
+	// Accumulate durations independently when timestamps stay at the origin.
+	track := &m.tracks[pkt.Idx]
+	if pkt.Time > m.pstart {
+		track.elapsed = pkt.Time - m.pstart
+	}
+	track.missingDuration = d <= 0
+	track.elapsed += max(d, 0)
+	m.dur = max(m.dur, track.elapsed)
+}
+
+func (m *Muxer) flushGOP() error {
+	if err := m.writeGop(); err != nil {
+		return err
+	}
+	m.gof.Packet = nil
+	m.resetTime()
+	return nil
 }
 
 func (m *Muxer) writeGop() (err error) {
@@ -191,7 +248,9 @@ func (m *Muxer) writeGop() (err error) {
 }
 
 func (m *Muxer) OpenNVR() (err error) {
-	m.WriteTrailer()
+	if err = m.closeFiles(); err != nil {
+		return err
+	}
 	t := time.Now().UTC()
 	if err = os.MkdirAll(fmt.Sprintf("%s/%s", m.patch, t.Format("2006/01/02")), 0755); err != nil {
 		return
@@ -208,7 +267,10 @@ func (m *Muxer) OpenNVR() (err error) {
 }
 
 func (m *Muxer) OpenMP4() (err error) {
-	m.WriteTrailer()
+	if err = m.WriteTrailer(); err != nil {
+		return err
+	}
+	m.resetTime()
 	m.start = time.Now().UTC()
 
 	d, err := m.filePatch()
@@ -347,11 +409,25 @@ func (m *Muxer) Codecs() string {
 }
 
 func (m *Muxer) WriteTrailer() (err error) {
+	if m.format == NVR && len(m.gof.Packet) > 0 {
+		if err = m.flushGOP(); err != nil {
+			return err
+		}
+	}
+	return m.closeFiles()
+}
+
+func (m *Muxer) closeFiles() (err error) {
 	if m.muxer != nil {
-		m.muxer.WriteTrailer()
+		if err = m.muxer.WriteTrailer(); err != nil {
+			return err
+		}
+		m.muxer = nil
 	}
 	if m.m != nil {
 		err = m.m.Close()
+		m.m = nil
+		m.h = -1
 	}
 	if m.d != nil {
 		if m.format == MP4 {
@@ -376,7 +452,8 @@ func (m *Muxer) WriteTrailer() (err error) {
 				m.dur,
 			)
 		}
-		err = m.d.Close()
+		err = errors.Join(err, m.d.Close())
+		m.d = nil
 	}
 
 	return
