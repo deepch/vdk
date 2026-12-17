@@ -3,8 +3,10 @@ package rtsp
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/deepch/vdk/codec/h264parser"
 )
@@ -190,5 +192,105 @@ func TestH264ParameterIncompleteSource(t *testing.T) {
 		if c.streams[0].CodecData == nil {
 			t.Fatal("missing complete pair")
 		}
+	}
+}
+
+// A missing marker queues B and A together. With a second track, the
+// entire sequence arrives while waiting for that track's initial pair.
+func TestH264ParameterReplay(t *testing.T) {
+	for _, udp := range []bool{false, true} {
+		for _, syncAV := range []bool{false, true} {
+			for _, probe := range []bool{false, true} {
+				t.Run(fmt.Sprintf("UDP=%v/SyncAV=%v/probe=%v", udp, syncAV, probe), func(t *testing.T) {
+					testH264ParameterReplay(t, udp, syncAV, probe)
+				})
+			}
+		}
+	}
+}
+
+func testH264ParameterReplay(t *testing.T, udp, syncAV, probe bool) {
+	c := testClient()
+	c.stage = stageWaitCodecData
+	c.setupIdx = []int{0}
+	if probe {
+		c.setupIdx = []int{0, 1}
+		c.streams[1] = &Stream{client: c, Sdp: c.streams[0].Sdp}
+	}
+	c.SyncAV = syncAV
+	c.startTimeline(make([]TrackSnapshot, len(c.setupIdx)))
+	c.conn = &connWithTimeout{}
+	c.conn.playback.Store(&playback{blocks: make(chan []byte)})
+	c.RtspTimeout = time.Second
+	if udp {
+		c.udp = newUDPTransport(net.IPv4(127, 0, 0, 1))
+		defer c.udp.close()
+	}
+	push := func(i int, seq uint16, marker bool, n ...[]byte) {
+		b := block(i, 96, marker, seq, uint32(seq)*3600, changeSTAP(n...))
+		if udp {
+			c.udp.packets <- udpPacket{stream: i, data: b[4:]}
+		} else {
+			c.earlyBlocks = append(c.earlyBlocks, b)
+		}
+	}
+	b := bytes.Clone(udpTestSPS)
+	b[3]++
+	push(0, 1, true, udpTestSPS, udpTestPPS, idrSlice2)
+	push(0, 2, false, b, idrSlice1)
+	push(0, 3, true, udpTestSPS, idrSlice2)
+	if probe {
+		push(1, 1, true, udpTestSPS, udpTestPPS, idrSlice1)
+	}
+	push(0, 4, true, []byte{0x68, 0xc0, 0, 0}, idrSlice1)
+	push(0, 5, true, mp2tPPS, idrSlice2)
+	push(0, 6, true, mp2tPPS, idrSlice1)
+	check := func(sps, pps []byte) {
+		t.Helper()
+		streams, err := c.Streams()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cd := streams[0].(h264parser.CodecData)
+		if !bytes.Equal(cd.SPS(), sps) || !bytes.Equal(cd.PPS(), pps) {
+			t.Fatalf("SPS %x PPS %x", cd.SPS(), cd.PPS())
+		}
+	}
+	change := func(sps, pps []byte) {
+		t.Helper()
+		for range 2 {
+			if _, err := c.ReadPacket(); err != ErrCodecDataChange {
+				t.Fatalf("change: %v", err)
+			}
+		}
+		next, err := c.HandleCodecDataChange()
+		if err != nil {
+			t.Fatal(err)
+		}
+		c = next
+		check(sps, pps)
+	}
+	read := func(idx int8, n []byte, ms int) {
+		t.Helper()
+		pkt, err := c.ReadPacket()
+		if err != nil || pkt.Idx != idx || !pkt.IsKeyFrame || !bytes.Equal(pkt.Data, avcc(n)) || idx == 0 && pkt.Time != time.Duration(ms)*time.Millisecond {
+			t.Fatalf("track %d at %d ms: %+v %v", idx, ms, pkt, err)
+		}
+	}
+	check(udpTestSPS, udpTestPPS)
+	read(0, idrSlice2, 0)
+	change(b, udpTestPPS)
+	read(0, idrSlice1, 40)
+	change(udpTestSPS, udpTestPPS)
+	read(0, idrSlice2, 80)
+	if probe {
+		read(1, idrSlice1, 0)
+	}
+	read(0, idrSlice1, 120)
+	change(udpTestSPS, mp2tPPS)
+	read(0, idrSlice2, 160)
+	read(0, idrSlice1, 200)
+	if len(c.probed) != 0 || len(c.streams[0].out) != 0 {
+		t.Fatal("unexpected queued picture")
 	}
 }

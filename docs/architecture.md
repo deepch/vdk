@@ -252,7 +252,16 @@ configuration. When the new pair is usable, `ReadPacket` returns
 `ErrCodecDataChange` before the first picture using it. Continue with
 the client returned by `HandleCodecDataChange()` to get the new codec
 data and read that queued picture, even when it arrived in the same
-STAP-A as the parameter sets. Muxers that can take new parameter sets
+STAP-A as the parameter sets. While other tracks are still being
+probed, the reader keeps each picture with its timing and codec
+configuration. It reports changes in delivery order after discovery.
+
+For H.264 RTP the reader checks parameter-set lengths and NAL types,
+parses the SPS and checks the PPS ID, its SPS reference, the two flags
+following the IDs and the slice-group count. It does not validate the
+rest of the PPS or match slice headers to PPS IDs.
+
+Muxers that can take new parameter sets
 (`webrtcv4.UpdateCodec`) carry on; files usually start a new segment.
 
 ## av/pubsub: one writer, many readers
