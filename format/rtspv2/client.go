@@ -107,6 +107,9 @@ type RTSPClient struct {
 	clientDigest        bool
 	clientBasic         bool
 	fuStarted           bool
+	fuSSRC              uint32 // H.264 FU-A only, valid while fuStarted
+	fuTimestamp         int64
+	fuNextSeq           uint16
 	options             RTSPClientOptions
 	BufferRtpPacket     *bytes.Buffer
 	vps                 []byte
@@ -823,7 +826,7 @@ func (client *RTSPClient) WritePacketRTCP(idx int8, pkts ...rtcp.Packet) error {
 	return client.WriteRTCP(idx, data)
 }
 
-// SSRC returns the SSRC of the last RTP packet of track idx, the media
+// SSRC returns the SSRC of the last accepted RTP packet of track idx, the media
 // SSRC of the feedback packets sent with WritePacketRTCP. ok is false
 // before the first packet.
 func (client *RTSPClient) SSRC(idx int8) (ssrc uint32, ok bool) {
