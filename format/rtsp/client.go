@@ -1430,6 +1430,20 @@ func rtpPayload(packet []byte) ([]byte, error) {
 }
 
 func (self *Stream) handleRtpPacket(packet []byte) (err error) {
+	// A timestamp identifies a picture only within one RTP source. Pending
+	// state, not a nonzero SSRC, tells us whether there is an owner.
+	if self.Sdp.Type == av.H264 && !self.Sdp.MP2T && len(packet) >= 12 &&
+		(len(self.au) != 0 || self.fuStarted || self.auDamaged) &&
+		binary.BigEndian.Uint32(packet[8:]) != self.auSSRC {
+		if !self.validRTP(packet) {
+			return nil
+		}
+		return self.handleNewSource(packet)
+	}
+	return self.depacketizeRTP(packet)
+}
+
+func (self *Stream) depacketizeRTP(packet []byte) (err error) {
 	if self.isCodecDataChange() {
 		err = ErrCodecDataChange
 		return
@@ -1536,9 +1550,9 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 			err = self.handleH265Payload(payload)
 		} else {
 			seq := binary.BigEndian.Uint16(packet[2:4])
-			ssrc := binary.BigEndian.Uint32(packet[8:12])
+			self.auSSRC = binary.BigEndian.Uint32(packet[8:12])
 			// Only consecutive FU-A packets from one source can form a NAL.
-			if self.fuStarted && (seq != self.fuNextSeq || ssrc != self.fuSSRC ||
+			if self.fuStarted && (seq != self.fuNextSeq ||
 				len(payload) < 2 || payload[0]&0x1f != 28) {
 				self.fuStarted = false
 				self.fuBuffer = nil
@@ -1556,7 +1570,6 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 			}
 			if self.fuStarted {
 				self.fuNextSeq = seq + 1
-				self.fuSSRC = ssrc
 			}
 		}
 		if err != nil {

@@ -161,20 +161,9 @@ func (c *Client) media(i int, p []byte) error {
 	// assembly and clock intact until the depacketizer accepts the packet.
 	now := time.Now()
 	if s != nil && s.id != id {
-		candidate := *stream
-		candidate.resetAssembly()
-		if err := candidate.handleRtpPacket(p); err != nil {
+		if err := stream.handleNewSource(p); err != nil {
 			return err
 		}
-		// Keep the shared SSRC pointer and transport configuration immutable.
-		stream.CodecData = candidate.CodecData
-		stream.vps, stream.sps, stream.pps = candidate.vps, candidate.sps, candidate.pps
-		stream.spsChanged, stream.ppsChanged = candidate.spsChanged, candidate.ppsChanged
-		stream.fuStarted, stream.fuBuffer = candidate.fuStarted, candidate.fuBuffer
-		stream.fuNextSeq, stream.fuSSRC = candidate.fuNextSeq, candidate.fuSSRC
-		stream.auDamaged = candidate.auDamaged
-		stream.au, stream.auTS, stream.auKey = candidate.au, candidate.auTS, candidate.auKey
-		stream.aacPartial, stream.out = candidate.aacPartial, candidate.out
 	} else if err := stream.handleRtpPacket(p); err != nil {
 		return err
 	}
