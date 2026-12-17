@@ -1064,7 +1064,14 @@ func (self *Client) HandleCodecDataChange() (_newcli *Client, err error) {
 		*newstream = *stream
 		newstream.client = newcli
 
-		if newstream.isCodecDataChange() {
+		if len(stream.out) > 0 && stream.out[0].update != nil {
+			cd := stream.out[0].update
+			newstream.CodecData = *cd
+			newstream.out = slices.Clone(stream.out)
+			newstream.out[0].update = nil
+			newstream.spsChanged = !bytes.Equal(newstream.sps, cd.SPS())
+			newstream.ppsChanged = !bytes.Equal(newstream.pps, cd.PPS())
+		} else if newstream.isCodecDataChange() {
 			if err = newstream.makeCodecData(); err != nil {
 				return
 			}
@@ -1083,10 +1090,10 @@ func (self *Stream) clearCodecDataChange() {
 }
 
 func (self *Stream) isCodecDataChange() bool {
-	if self.spsChanged && self.ppsChanged {
-		return true
+	if self.Sdp.Type == av.H264 && !self.Sdp.MP2T && self.CodecData != nil {
+		return false
 	}
-	return false
+	return self.spsChanged && self.ppsChanged
 }
 
 func (self *Stream) timeScale() int {
@@ -1124,7 +1131,15 @@ func (self *Stream) makeCodecData() (err error) {
 				}
 			}
 
-			if len(self.sps) > 0 && len(self.pps) > 0 {
+			if !self.Sdp.MP2T {
+				cd := self.h264Pair()
+				if cd == nil {
+					return fmt.Errorf("rtsp: missing or invalid h264 sps/pps")
+				}
+				self.CodecData = *cd
+				return nil
+			}
+			if len(self.sps) >= 4 && len(self.pps) > 0 {
 				if self.CodecData, err = h264parser.NewCodecDataFromSPSAndPPS(self.sps, self.pps); err != nil {
 					err = fmt.Errorf("rtsp: h264 sps/pps invalid: %s", err)
 					return
@@ -1239,39 +1254,31 @@ func (self *Stream) handleH264Payload(timestamp uint32, packet []byte) (err erro
 		}
 		// One slice of the current picture; handleRtpPacket emits the
 		// whole access unit. The block buffer is reused, so copy.
+		if len(self.au) == 0 {
+			self.auUpdate = self.h264Update()
+		}
 		if naluType == 5 {
 			self.auKey = true
 		}
 		self.au = append(self.au, append([]byte(nil), packet...))
 
-	case naluType == 7: // sps
-		if self.client != nil && self.client.DebugRtp {
-			fmt.Println("rtsp: got sps")
+	case naluType == 7 || naluType == 8:
+		dst, changed := &self.sps, &self.spsChanged
+		if naluType == 8 {
+			dst, changed = &self.pps, &self.ppsChanged
 		}
-		if len(self.sps) == 0 {
-			self.sps = packet
-			self.makeCodecData()
-		} else if bytes.Compare(self.sps, packet) != 0 {
-			self.spsChanged = true
-			self.sps = packet
-			if self.client != nil && self.client.DebugRtp {
-				fmt.Println("rtsp: sps changed")
+		if bytes.Equal(*dst, packet) {
+			return nil
+		}
+		*dst = bytes.Clone(packet)
+		if self.CodecData == nil {
+			if self.Sdp.MP2T {
+				self.makeCodecData()
+			} else if cd := self.h264Pair(); cd != nil {
+				self.CodecData = *cd
 			}
-		}
-
-	case naluType == 8: // pps
-		if self.client != nil && self.client.DebugRtp {
-			fmt.Println("rtsp: got pps")
-		}
-		if len(self.pps) == 0 {
-			self.pps = packet
-			self.makeCodecData()
-		} else if bytes.Compare(self.pps, packet) != 0 {
-			self.ppsChanged = true
-			self.pps = packet
-			if self.client != nil && self.client.DebugRtp {
-				fmt.Println("rtsp: pps changed")
-			}
+		} else {
+			*changed = true
 		}
 
 	case naluType == 28: // FU-A
@@ -1431,7 +1438,7 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 	// A timestamp identifies a picture only within one RTP source. Pending
 	// state, not a nonzero SSRC, tells us whether there is an owner.
 	if self.Sdp.Type == av.H264 && !self.Sdp.MP2T && len(packet) >= 12 &&
-		(len(self.au) != 0 || self.fuStarted || self.auDamaged) &&
+		(len(self.au) != 0 || self.fuStarted || self.auDamaged || self.spsChanged || self.ppsChanged || (self.haveAUSource && self.CodecData == nil)) &&
 		binary.BigEndian.Uint32(packet[8:]) != self.auSSRC {
 		if !self.validRTP(packet) {
 			return nil
@@ -1556,8 +1563,11 @@ func (self *Stream) depacketizeRTP(packet []byte) (err error) {
 				self.fuStarted = false
 				self.fuBuffer = nil
 			}
+			cd, sps, pps, sc, pc := self.CodecData, self.sps, self.pps, self.spsChanged, self.ppsChanged
 			err = self.handleH264Payload(timestamp, payload)
 			if err != nil {
+				self.CodecData, self.sps, self.pps, self.spsChanged, self.ppsChanged = cd, sps, pps, sc, pc
+				self.auUpdate = nil
 				// A later NAL can fail after earlier slices have been appended.
 				// Discard the whole picture, leaving completed frames in out.
 				self.auDamaged = true
@@ -1746,8 +1756,7 @@ func (self *Client) handleBlock(block []byte) (pkt av.Packet, ok bool, err error
 		}
 	}
 
-	pkt, ok = self.popPacket(i)
-	return
+	return self.nextPacket(i)
 }
 
 // popPacket returns the oldest ready frame of stream i.
@@ -1828,7 +1837,7 @@ func (self *Client) readOne(timeout time.Duration) (pkt av.Packet, ok bool, size
 	}
 	// A timestamp change and marker can complete two frames at once.
 	for i := range self.streams {
-		if pkt, ok = self.popPacket(i); ok {
+		if pkt, ok, err = self.nextPacket(i); ok || err != nil {
 			return
 		}
 	}
@@ -1852,7 +1861,7 @@ func (self *Client) readOne(timeout time.Duration) (pkt av.Packet, ok bool, size
 			err = herr
 			return
 		}
-		pkt, ok = self.popPacket(p.stream)
+		pkt, ok, err = self.nextPacket(p.stream)
 		return
 	}
 	var res Response

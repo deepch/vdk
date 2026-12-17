@@ -71,6 +71,7 @@ func (s *Stream) resetAssembly() {
 	s.fuStarted = false
 	s.fuBuffer = nil
 	s.au = nil
+	s.auUpdate = nil
 	s.auKey = false
 	s.auDamaged = false
 	s.aacPartial = aacFragmentState{}

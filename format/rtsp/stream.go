@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/deepch/vdk/av"
+	"github.com/deepch/vdk/codec/h264parser"
 	"github.com/deepch/vdk/format/rtsp/sdp"
 	"github.com/deepch/vdk/format/ts"
 )
@@ -44,6 +45,7 @@ type Stream struct {
 	// H.264/H.265 access unit being assembled: every slice NAL unit of one
 	// picture, which share an RTP timestamp. It is complete at the RTP
 	// marker bit or when the timestamp changes.
+	auUpdate  *h264parser.CodecData
 	au        [][]byte
 	auTS      uint32
 	auKey     bool
@@ -60,6 +62,7 @@ type Stream struct {
 
 // frame owns its RTP timestamp or its original MP2T PES timestamps.
 type frame struct {
+	update   *h264parser.CodecData
 	pes      *pesStamp
 	data     []byte
 	ts       uint32
@@ -102,7 +105,8 @@ func (self *Stream) flushTimedAU(stamp *pesStamp) {
 		b = append(b, byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
 		b = append(b, nalu...)
 	}
-	self.out = append(self.out, frame{data: b, ts: self.auTS, key: self.auKey, pes: stamp})
+	self.out = append(self.out, frame{update: self.auUpdate, data: b, ts: self.auTS, key: self.auKey, pes: stamp})
+	self.auUpdate = nil
 	self.au = self.au[:0]
 	self.auKey = false
 }
@@ -112,6 +116,12 @@ func (self *Stream) flushTimedAU(stamp *pesStamp) {
 func (stream *Stream) handleNewSource(p []byte) error {
 	candidate := *stream
 	candidate.resetAssembly()
+	if cd, ok := stream.CodecData.(h264parser.CodecData); ok && !stream.Sdp.MP2T {
+		candidate.sps, candidate.pps = cd.SPS(), cd.PPS()
+		candidate.clearCodecDataChange()
+	} else if stream.Sdp.Type == av.H264 && !stream.Sdp.MP2T {
+		candidate.sps, candidate.pps = nil, nil
+	}
 	if err := candidate.depacketizeRTP(p); err != nil {
 		return err
 	}
@@ -122,6 +132,7 @@ func (stream *Stream) handleNewSource(p []byte) error {
 	stream.fuStarted, stream.fuBuffer = candidate.fuStarted, candidate.fuBuffer
 	stream.fuNextSeq, stream.auSSRC = candidate.fuNextSeq, candidate.auSSRC
 	stream.haveAUSource = candidate.haveAUSource
+	stream.auUpdate = candidate.auUpdate
 	stream.auDamaged = candidate.auDamaged
 	stream.au, stream.auTS, stream.auKey = candidate.au, candidate.auTS, candidate.auKey
 	stream.aacPartial = candidate.aacPartial
