@@ -1135,34 +1135,46 @@ func (self *Stream) makeCodecData() (err error) {
 	return
 }
 
-func (self *Stream) handleBuggyAnnexbH264Packet(timestamp uint32, packet []byte) (isBuggy bool, err error) {
-	if len(packet) >= 4 && packet[0] == 0 && packet[1] == 0 && packet[2] == 0 && packet[3] == 1 {
-		isBuggy = true
-		if nalus, typ := h264parser.SplitNALUs(packet); typ != h264parser.NALU_RAW {
-			for _, nalu := range nalus {
-				if len(nalu) > 0 {
-					if err = self.handleH264Payload(timestamp, nalu); err != nil {
-						return
-					}
-				}
+// Some cameras send Annex B inside RTP. Split explicitly since SplitNALUs
+// tries AVCC first and can mistake a start code and NAL header for a length.
+func (self *Stream) handleH264AnnexB(timestamp uint32, data []byte) error {
+	for len(data) > 0 {
+		nalu, rest, found := bytes.Cut(data, h264parser.StartCodeBytes)
+		if found {
+			// A four-byte start code has one extra zero before 00 00 01.
+			nalu = bytes.TrimSuffix(nalu, []byte{0})
+		}
+		if len(nalu) > 0 {
+			if err := self.handleH264Payload(timestamp, nalu); err != nil {
+				return err
 			}
 		}
+		data = rest
 	}
-	return
+	return nil
 }
 
 func (self *Stream) handleH264Payload(timestamp uint32, packet []byte) (err error) {
-	if len(packet) < 2 {
-		err = fmt.Errorf("rtp: h264 packet too short")
-		return
+	if len(packet) == 0 {
+		return fmt.Errorf("rtp: h264 packet too short")
 	}
-
-	var isBuggy bool
-	if isBuggy, err = self.handleBuggyAnnexbH264Packet(timestamp, packet); isBuggy {
-		return
-	}
-
 	naluType := packet[0] & 0x1f
+	switch naluType {
+	case 0:
+		if data, ok := bytes.CutPrefix(packet, h264parser.StartCodeBytes); ok {
+			return self.handleH264AnnexB(timestamp, data)
+		}
+		if data, ok := bytes.CutPrefix(packet, []byte{0, 0, 0, 1}); ok {
+			return self.handleH264AnnexB(timestamp, data)
+		}
+		return nil
+	case 30, 31:
+		// Ignore unspecified units without skipping RTP marker processing.
+		return nil
+	}
+	if len(packet) < 2 {
+		return fmt.Errorf("rtp: h264 packet too short")
+	}
 
 	/*
 		Table 7-1 – NAL unit type codes
@@ -1182,6 +1194,10 @@ func (self *Stream) handleH264Payload(timestamp uint32, packet []byte) (err erro
 	*/
 	switch {
 	case naluType >= 1 && naluType <= 5:
+		// Keep parsing the tail for codec errors, but never queue its slices.
+		if self.auDamaged {
+			return nil
+		}
 		// One slice of the current picture; handleRtpPacket emits the
 		// whole access unit. The block buffer is reused, so copy.
 		if naluType == 5 {
@@ -1310,10 +1326,13 @@ func (self *Stream) handleH264Payload(timestamp uint32, packet []byte) (err erro
 			containing two single-time aggregation units
 		*/
 		packet = packet[1:]
-		for len(packet) >= 2 {
+		for len(packet) > 0 {
+			if len(packet) < 2 {
+				return fmt.Errorf("rtp: truncated H264 STAP-A length")
+			}
 			size := int(packet[0])<<8 | int(packet[1])
 			if size+2 > len(packet) {
-				break
+				return fmt.Errorf("rtp: truncated H264 STAP-A NAL unit")
 			}
 			if err = self.handleH264Payload(timestamp, packet[2:size+2]); err != nil {
 				return
@@ -1457,6 +1476,7 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 		// complete even if its marker packet was lost.
 		if timestamp != self.auTS {
 			self.flushAU()
+			self.auDamaged = false
 			// A fragment whose end packet was lost cannot continue
 			// into another picture.
 			self.fuStarted = false
@@ -1475,6 +1495,16 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 				self.fuBuffer = nil
 			}
 			err = self.handleH264Payload(timestamp, payload)
+			if err != nil {
+				// A later NAL can fail after earlier slices have been appended.
+				// Discard the whole picture, leaving completed frames in out.
+				self.auDamaged = true
+				self.au = nil
+				self.auKey = false
+				self.fuStarted = false
+				self.fuBuffer = nil
+				return err
+			}
 			if self.fuStarted {
 				self.fuNextSeq = seq + 1
 				self.fuSSRC = ssrc
