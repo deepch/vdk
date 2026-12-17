@@ -519,6 +519,10 @@ func NewCodecDataFromAVCDecoderConfRecord(record []byte) (self CodecData, err er
 }
 
 func NewCodecDataFromVPSAndSPSAndPPS(vps, sps, pps []byte) (self CodecData, err error) {
+	if len(vps) < 2 || len(sps) < 6 || len(pps) < 2 {
+		err = ErrorH265IncorectUnitSize
+		return
+	}
 	recordinfo := AVCDecoderConfRecord{}
 	recordinfo.AVCProfileIndication = sps[3]
 	recordinfo.ProfileCompatibility = sps[4]

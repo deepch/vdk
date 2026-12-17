@@ -265,35 +265,7 @@ func (client *RTSPClient) start(conn net.Conn, setupHeaders, playHeaders map[str
 		}
 		client.channels = append(client.channels, client.chTMP)
 		if i2.AVType == VIDEO {
-			if i2.Type == av.H264 {
-				if len(i2.SpropParameterSets) > 1 {
-					if codecData, err := h264parser.NewCodecDataFromSPSAndPPS(i2.SpropParameterSets[0], i2.SpropParameterSets[1]); err == nil {
-						client.sps = i2.SpropParameterSets[0]
-						client.pps = i2.SpropParameterSets[1]
-						client.CodecData = append(client.CodecData, codecData)
-					}
-				} else {
-					client.CodecData = append(client.CodecData, h264parser.CodecData{})
-					client.WaitCodec = true
-				}
-				client.FPS = i2.FPS
-				client.videoCodec = av.H264
-			} else if i2.Type == av.H265 {
-				if len(i2.SpropVPS) > 1 && len(i2.SpropSPS) > 1 && len(i2.SpropPPS) > 1 {
-					if codecData, err := h265parser.NewCodecDataFromVPSAndSPSAndPPS(i2.SpropVPS, i2.SpropSPS, i2.SpropPPS); err == nil {
-						client.vps = i2.SpropVPS
-						client.sps = i2.SpropSPS
-						client.pps = i2.SpropPPS
-						client.CodecData = append(client.CodecData, codecData)
-					}
-				} else {
-					client.CodecData = append(client.CodecData, h265parser.CodecData{})
-				}
-				client.videoCodec = av.H265
-
-			} else {
-				client.Println("SDP Video Codec Type Not Supported", i2.Type)
-			}
+			client.addVideoCodec(i2)
 			client.videoIDX = int8(len(client.CodecData) - 1)
 			client.videoID = client.chTMP
 		}
@@ -896,6 +868,46 @@ func stringInBetween(str string, start string, end string) (result string) {
 	}
 	str = str[:e]
 	return str
+}
+
+// addVideoCodec adds the codec data of an H.264 or H.265 media of the SDP.
+// When the SDP has no parameter sets (sprop-parameter-sets, sprop-vps/sps/
+// pps), or they do not parse, it adds empty codec data of the type, so that
+// the video keeps its stream index, and sets WaitCodec: the codec data is
+// replaced, with SignalCodecUpdate, when the parameter sets come in the
+// stream. Before, H.265 did not set WaitCodec, and parameter sets that did
+// not parse left the video out of CodecData.
+func (client *RTSPClient) addVideoCodec(media sdp.Media) {
+	switch media.Type {
+	case av.H264:
+		client.videoCodec = av.H264
+		client.FPS = media.FPS
+		if len(media.SpropParameterSets) > 1 {
+			if codecData, err := h264parser.NewCodecDataFromSPSAndPPS(media.SpropParameterSets[0], media.SpropParameterSets[1]); err == nil {
+				client.sps = media.SpropParameterSets[0]
+				client.pps = media.SpropParameterSets[1]
+				client.CodecData = append(client.CodecData, codecData)
+				return
+			}
+		}
+		client.CodecData = append(client.CodecData, h264parser.CodecData{})
+		client.WaitCodec = true
+	case av.H265:
+		client.videoCodec = av.H265
+		if len(media.SpropVPS) > 1 && len(media.SpropSPS) > 1 && len(media.SpropPPS) > 1 {
+			if codecData, err := h265parser.NewCodecDataFromVPSAndSPSAndPPS(media.SpropVPS, media.SpropSPS, media.SpropPPS); err == nil {
+				client.vps = media.SpropVPS
+				client.sps = media.SpropSPS
+				client.pps = media.SpropPPS
+				client.CodecData = append(client.CodecData, codecData)
+				return
+			}
+		}
+		client.CodecData = append(client.CodecData, h265parser.CodecData{})
+		client.WaitCodec = true
+	default:
+		client.Println("SDP Video Codec Type Not Supported", media.Type)
+	}
 }
 
 func (client *RTSPClient) CodecUpdateSPS(val []byte) {

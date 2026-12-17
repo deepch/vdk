@@ -1,13 +1,11 @@
 package webrtc
 
 import (
-	"bytes"
 	"encoding/base64"
 	"errors"
 	"log"
+	"sync"
 	"time"
-
-	"github.com/deepch/vdk/codec/h264parser"
 
 	"github.com/deepch/vdk/av"
 	"github.com/pion/interceptor"
@@ -25,6 +23,7 @@ var (
 
 type Muxer struct {
 	streams   map[int8]*Stream
+	mu        sync.Mutex // status and stop, set from pion's callbacks
 	status    webrtc.ICEConnectionState
 	stop      bool
 	pc        *webrtc.PeerConnection
@@ -33,8 +32,10 @@ type Muxer struct {
 	Options   Options
 }
 type Stream struct {
-	codec av.CodecData
-	track *webrtc.TrackLocalStaticSample
+	codec   av.CodecData
+	track   *webrtc.TrackLocalStaticSample
+	pending *av.Packet    // H.264: held back until the next packet, see h264Sample
+	lastDur time.Duration // H.264: duration of the last sample written
 }
 type Options struct {
 	// ICEServers is a required array of ICE server URLs to connect to (e.g., STUN or TURN server URLs)
@@ -67,7 +68,7 @@ func (element *Muxer) NewPeerConnection(configuration webrtc.Configuration) (*we
 		})
 	}
 	m := &webrtc.MediaEngine{}
-	if err := m.RegisterDefaultCodecs(); err != nil {
+	if err := registerCodecs(m); err != nil {
 		return nil, err
 	}
 	i := &interceptor.Registry{}
@@ -117,9 +118,7 @@ func (element *Muxer) WriteHeader(streams []av.CodecData, sdp64 string) (string,
 		var track *webrtc.TrackLocalStaticSample
 		if i2.Type().IsVideo() {
 			if i2.Type() == av.H264 {
-				track, err = webrtc.NewTrackLocalStaticSample(webrtc.RTPCodecCapability{
-					MimeType: webrtc.MimeTypeH264,
-				}, "pion-rtsp-video", "pion-video")
+				track, err = webrtc.NewTrackLocalStaticSample(h264Capability(i2), "pion-rtsp-video", "pion-video")
 				if err != nil {
 					return "", err
 				}
@@ -176,7 +175,9 @@ func (element *Muxer) WriteHeader(streams []av.CodecData, sdp64 string) (string,
 		return "", ErrorNotTrackAvailable
 	}
 	peerConnection.OnICEConnectionStateChange(func(connectionState webrtc.ICEConnectionState) {
+		element.mu.Lock()
 		element.status = connectionState
+		element.mu.Unlock()
 		if connectionState == webrtc.ICEConnectionStateDisconnected {
 			element.Close()
 		}
@@ -220,14 +221,17 @@ func (element *Muxer) WritePacket(pkt av.Packet) (err error) {
 			element.Close()
 		}
 	}()
-	if element.stop {
+	element.mu.Lock()
+	stop, status := element.stop, element.status
+	element.mu.Unlock()
+	if stop {
 		return ErrorClientOffline
 	}
-	if element.status == webrtc.ICEConnectionStateChecking {
+	if status == webrtc.ICEConnectionStateChecking {
 		WritePacketSuccess = true
 		return nil
 	}
-	if element.status != webrtc.ICEConnectionStateConnected {
+	if status != webrtc.ICEConnectionStateConnected {
 		return nil
 	}
 	if tmp, ok := element.streams[pkt.Idx]; ok {
@@ -237,30 +241,13 @@ func (element *Muxer) WritePacket(pkt av.Packet) (err error) {
 		}
 		switch tmp.codec.Type() {
 		case av.H264:
-			nalus, _ := h264parser.SplitNALUs(pkt.Data)
-			for _, nalu := range nalus {
-				naltype := nalu[0] & 0x1f
-				if naltype == 5 {
-					codec := tmp.codec.(h264parser.CodecData)
-					err = tmp.track.WriteSample(media.Sample{Data: append([]byte{0, 0, 0, 1}, bytes.Join([][]byte{codec.SPS(), codec.PPS(), nalu}, []byte{0, 0, 0, 1})...), Duration: pkt.Duration})
-				} else {
-					err = tmp.track.WriteSample(media.Sample{Data: append([]byte{0, 0, 0, 1}, nalu...), Duration: pkt.Duration})
-				}
-				if err != nil {
+			if sample, ok := tmp.h264Sample(pkt); ok {
+				if err = tmp.track.WriteSample(sample); err != nil {
 					return err
 				}
 			}
 			WritePacketSuccess = true
 			return
-			/*
-
-				if pkt.IsKeyFrame {
-					pkt.Data = append([]byte{0, 0, 0, 1}, bytes.Join([][]byte{codec.SPS(), codec.PPS(), pkt.Data[4:]}, []byte{0, 0, 0, 1})...)
-				} else {
-					pkt.Data = pkt.Data[4:]
-				}
-
-			*/
 		case av.PCM_ALAW:
 		case av.OPUS:
 		case av.PCM_MULAW:
@@ -285,7 +272,9 @@ func (element *Muxer) WritePacket(pkt av.Packet) (err error) {
 }
 
 func (element *Muxer) Close() error {
+	element.mu.Lock()
 	element.stop = true
+	element.mu.Unlock()
 	if element.pc != nil {
 		err := element.pc.Close()
 		if err != nil {
