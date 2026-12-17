@@ -28,7 +28,8 @@ func aacFragment(s *Stream, seq uint16, ts, ssrc uint32, marker bool, header uin
 func TestAACFragments(t *testing.T) {
 	a, b := &Stream{}, &Stream{}
 	for _, s := range []*Stream{a, b} {
-		s.Sdp = sdp.Media{Type: av.AAC, TimeScale: 48000}
+		s.Sdp = sdp.Media{Type: av.AAC, PayloadType: 97, TimeScale: 48000}
+		s.aacDuration = 1024 * time.Second / 48000
 	}
 	c := Client{streams: []*Stream{a}, setupMap: []int{0}}
 	const start = 0xfffffe00
@@ -59,7 +60,7 @@ func TestAACFragments(t *testing.T) {
 	}
 	for i, want := range []string{"abcd", "e"} {
 		p, ok := c.popPacket(0)
-		if !ok || string(p.Data) != want || p.Time != time.Duration(i)*1024*time.Second/48000 {
+		if !ok || p.Duration != 1024*time.Second/48000 || string(p.Data) != want || p.Time != time.Duration(i)*1024*time.Second/48000 {
 			t.Fatalf("got %+v, want %s", p, want)
 		}
 	}

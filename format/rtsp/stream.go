@@ -35,6 +35,8 @@ type Stream struct {
 	// set when the codec cannot be depacketized; such a stream is not set up
 	unsupported  bool
 	aacConfigErr error
+	aacDuration  time.Duration // one complete AU, independent of AU-Index-delta
+	aacStep      uint32        // exact RTP ticks per AU, zero if unknown
 	aacPartial   aacFragmentState
 
 	// H.264/H.265 access unit being assembled: every slice NAL unit of one
@@ -56,9 +58,10 @@ type Stream struct {
 
 // frame is one depacketized media frame with its RTP timestamp.
 type frame struct {
-	data []byte
-	ts   uint32
-	key  bool
+	data     []byte
+	ts       uint32
+	key      bool
+	duration time.Duration
 }
 
 // time converts an RTP timestamp to a time since the first packet of

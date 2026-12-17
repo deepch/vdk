@@ -1,6 +1,7 @@
 package sdp
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/hex"
 	"log"
@@ -40,6 +41,13 @@ func Parse(content string) (Session, []Media) {
 
 // ParseWithControl also returns the session-level a=control, distinct from u=.
 func ParseWithControl(content string) (sess Session, medias []Media, control string) {
+	sess, medias, control, _ = ParseWithDurations(content)
+	return
+}
+
+// ParseWithDurations also returns RFC 3640 constantDuration in RTP ticks
+// per track. Zero means absent, -1 means invalid or conflicting signaling.
+func ParseWithDurations(content string) (sess Session, medias []Media, control string, ticks []int64) {
 	inSession := true
 	var media *Media
 	for _, line := range strings.Split(content, "\n") {
@@ -63,6 +71,7 @@ func ParseWithControl(content string) (sess Session, medias []Media, control str
 				continue
 			}
 			medias = append(medias, Media{AVType: fields[0], PayloadType: pt, MP2T: pt == 33})
+			ticks = append(ticks, 0)
 			media = &medias[len(medias)-1]
 			switch pt {
 			case 0:
@@ -101,7 +110,7 @@ func ParseWithControl(content string) (sess Session, medias []Media, control str
 					media.Rtpmap = pt
 					parseRtpmap(media, params)
 				} else {
-					parseFmtp(media, params)
+					parseFmtp(media, params, &ticks[len(ticks)-1])
 				}
 			}
 		}
@@ -147,20 +156,45 @@ func parseRtpmap(media *Media, params string) {
 	}
 }
 
-func parseFmtp(media *Media, params string) {
+func parseFmtp(media *Media, params string, ticks *int64) {
 	for _, param := range strings.Split(params, ";") {
 		key, val, ok := strings.Cut(param, "=")
+		key = strings.ToLower(strings.TrimSpace(key))
 		if !ok {
+			switch key {
+			case "constantduration", "config", "sizelength", "indexlength", "indexdeltalength":
+				*ticks = -1
+			}
 			continue
 		}
 		val = strings.TrimSpace(val)
-		switch strings.ToLower(strings.TrimSpace(key)) {
+		switch key {
+		case "constantduration":
+			n, err := strconv.ParseUint(val, 10, 32)
+			if err != nil || n == 0 || (*ticks != 0 && *ticks != int64(n)) {
+				*ticks = -1
+			} else {
+				*ticks = int64(n)
+			}
 		case "config":
-			media.Config, _ = hex.DecodeString(val)
-		case "sizelength":
-			media.SizeLength, _ = strconv.Atoi(val)
-		case "indexlength":
-			media.IndexLength, _ = strconv.Atoi(val)
+			config, err := hex.DecodeString(val)
+			if err != nil || len(config) == 0 || (media.Config != nil && !bytes.Equal(media.Config, config)) {
+				*ticks = -1
+			}
+			media.Config = config
+		case "sizelength", "indexlength", "indexdeltalength":
+			// The depacketizer assumes 13/3/3 only when widths are omitted.
+			// Preserve legacy parsing, but don't infer timing for ambiguous AUs.
+			want := uint64(3)
+			if key == "sizelength" {
+				want = 13
+				media.SizeLength, _ = strconv.Atoi(val)
+			} else if key == "indexlength" {
+				media.IndexLength, _ = strconv.Atoi(val)
+			}
+			if n, err := strconv.ParseUint(val, 10, 32); err != nil || n != want {
+				*ticks = -1
+			}
 		case "sprop-vps":
 			val, err := base64.StdEncoding.DecodeString(val)
 			if err == nil {
