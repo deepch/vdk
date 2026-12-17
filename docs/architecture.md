@@ -227,7 +227,7 @@ flowchart TD
     pt -- "H.264 single NAL 1-23" --> au
     pt -- "H.264 STAP-A 24 /<br/>H.265 AP 48" --> split["split aggregated NAL units"] --> au
     pt -- "H.264 FU-A 28 /<br/>H.265 FU 49" --> fu["reassemble fragments<br/>(dropped if the start was lost)"] --> au
-    pt -- "SPS/PPS/VPS" --> params["update codec data;<br/>both changed: ErrCodecDataChange"]
+    pt -- "SPS/PPS/VPS" --> params["update codec data;<br/>signal ErrCodecDataChange"]
     pt -- "MPEG-TS, payload 33" --> ts["format/ts push demuxer"] --> au
     pt -- "AAC, G.711, Opus" --> frame
     au["access unit<br/>all NAL units of one timestamp"] -->|"marker bit, or<br/>timestamp changed"| frame["av.Packet<br/>AVCC, IsKeyFrame, Time"]
@@ -247,10 +247,21 @@ flowchart TD
 
 ### Codec changes
 
-A camera that restarts its encoder (new resolution) sends new SPS and
-PPS. When both differ from the known ones, `ReadPacket` returns
-`ErrCodecDataChange`; call `HandleCodecDataChange()` to get a client
-with the new codec data. Muxers that can take new parameter sets
+For H.264 over RTP, changing either SPS or PPS can change the codec
+configuration. When the new pair is usable, `ReadPacket` returns
+`ErrCodecDataChange` before the first picture using it. Continue with
+the client returned by `HandleCodecDataChange()` to get the new codec
+data and read that queued picture, even when it arrived in the same
+STAP-A as the parameter sets. While other tracks are still being
+probed, the reader keeps each picture with its timing and codec
+configuration. It reports changes in delivery order after discovery.
+
+For H.264 RTP the reader checks parameter-set lengths and NAL types,
+parses the SPS and checks the PPS ID, its SPS reference, the two flags
+following the IDs and the slice-group count. It does not validate the
+rest of the PPS or match slice headers to PPS IDs.
+
+Muxers that can take new parameter sets
 (`webrtcv4.UpdateCodec`) carry on; files usually start a new segment.
 
 ## av/pubsub: one writer, many readers

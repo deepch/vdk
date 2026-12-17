@@ -63,7 +63,6 @@ func (c *Client) startTimeline(tracks []TrackSnapshot) {
 		c.timeline.tracks[i].info = tracks[idx]
 	}
 	c.probed = nil
-	c.probeTimes = nil
 }
 
 func (s *Stream) resetAssembly() {
@@ -71,6 +70,7 @@ func (s *Stream) resetAssembly() {
 	s.fuStarted = false
 	s.fuBuffer = nil
 	s.au = nil
+	s.auCodec = nil
 	s.auKey = false
 	s.auDamaged = false
 	s.aacPartial = aacFragmentState{}

@@ -71,10 +71,9 @@ type Client struct {
 	// SyncAV aligns RTP presentation timestamps across tracks using PLAY
 	// RTP-Info and RTCP sender reports. Set before SETUP. Serialize PLAY
 	// with packet reads. See TIMELINE.md for fallback and limitations.
-	SyncAV     bool
-	timeline   *timeline
-	ignoredFU  bool // last transport message was a foreign H.264 continuation
-	probeTimes []frameTime
+	SyncAV    bool
+	timeline  *timeline
+	ignoredFU bool // last transport message was a foreign H.264 continuation
 
 	reconnect bool
 	stage     int
@@ -98,7 +97,7 @@ type Client struct {
 	setupBase   controlBase
 	streams     []*Stream
 	streamsintf []av.CodecData
-	probed      []av.Packet
+	probed      []probedPacket
 	body        io.Reader
 }
 
@@ -220,14 +219,18 @@ func (self *Client) allCodecDataReady() bool {
 }
 
 // Bound input even when RTP fragments never complete a frame. Keep the
-// output local until all selected tracks are ready, in demux order.
+// output in demux order and discard it if discovery fails.
 func (self *Client) probe() error {
 	deadline := time.Now().Add(10 * time.Second)
 	if self.timeline == nil && self.udp == nil && self.conn.playback.Load() == nil {
 		defer self.conn.limitReads(deadline)()
 	}
-	var packets []av.Packet
-	self.probeTimes = nil
+	self.probed = nil
+	defer func() {
+		if self.stage != stageCodecDataDone {
+			self.probed = nil
+		}
+	}()
 	var budget mediaBudget
 	remaining := 16 << 20
 	for n := 0; !self.allCodecDataReady(); n++ {
@@ -241,7 +244,7 @@ func (self *Client) probe() error {
 				return os.ErrDeadlineExceeded
 			}
 		}
-		pkt, ok, size, err := self.readOne(timeout)
+		_, _, size, err := self.readOne(timeout)
 		if err != nil {
 			return err
 		}
@@ -249,11 +252,7 @@ func (self *Client) probe() error {
 		if remaining < 0 {
 			return fmt.Errorf("rtsp: codec probe byte limit exceeded")
 		}
-		if ok {
-			packets = append(packets, pkt)
-		}
 	}
-	self.probed = packets
 	self.stage = stageCodecDataDone
 	return nil
 }
@@ -1059,12 +1058,16 @@ func (self *Client) HandleCodecDataChange() (_newcli *Client, err error) {
 	newcli := &Client{}
 	*newcli = *self
 	newcli.streams = []*Stream{}
-	for _, stream := range self.streams {
+	for i, stream := range self.streams {
 		newstream := &Stream{}
 		*newstream = *stream
 		newstream.client = newcli
 
-		if newstream.isCodecDataChange() {
+		if cd := self.pendingH264(i); cd != nil {
+			newstream.CodecData = *cd
+			newstream.spsChanged = !bytes.Equal(newstream.sps, cd.SPS())
+			newstream.ppsChanged = !bytes.Equal(newstream.pps, cd.PPS())
+		} else if newstream.isCodecDataChange() {
 			if err = newstream.makeCodecData(); err != nil {
 				return
 			}
@@ -1083,10 +1086,10 @@ func (self *Stream) clearCodecDataChange() {
 }
 
 func (self *Stream) isCodecDataChange() bool {
-	if self.spsChanged && self.ppsChanged {
-		return true
+	if self.Sdp.Type == av.H264 && !self.Sdp.MP2T && self.CodecData != nil {
+		return false
 	}
-	return false
+	return self.spsChanged && self.ppsChanged
 }
 
 func (self *Stream) timeScale() int {
@@ -1124,7 +1127,15 @@ func (self *Stream) makeCodecData() (err error) {
 				}
 			}
 
-			if len(self.sps) > 0 && len(self.pps) > 0 {
+			if !self.Sdp.MP2T {
+				cd := self.h264Pair()
+				if cd == nil {
+					return fmt.Errorf("rtsp: missing or invalid h264 sps/pps")
+				}
+				self.CodecData = *cd
+				return nil
+			}
+			if len(self.sps) >= 4 && len(self.pps) > 0 {
 				if self.CodecData, err = h264parser.NewCodecDataFromSPSAndPPS(self.sps, self.pps); err != nil {
 					err = fmt.Errorf("rtsp: h264 sps/pps invalid: %s", err)
 					return
@@ -1239,39 +1250,31 @@ func (self *Stream) handleH264Payload(timestamp uint32, packet []byte) (err erro
 		}
 		// One slice of the current picture; handleRtpPacket emits the
 		// whole access unit. The block buffer is reused, so copy.
+		if len(self.au) == 0 {
+			self.auCodec = self.h264PictureCodec()
+		}
 		if naluType == 5 {
 			self.auKey = true
 		}
 		self.au = append(self.au, append([]byte(nil), packet...))
 
-	case naluType == 7: // sps
-		if self.client != nil && self.client.DebugRtp {
-			fmt.Println("rtsp: got sps")
+	case naluType == 7 || naluType == 8:
+		dst, changed := &self.sps, &self.spsChanged
+		if naluType == 8 {
+			dst, changed = &self.pps, &self.ppsChanged
 		}
-		if len(self.sps) == 0 {
-			self.sps = packet
-			self.makeCodecData()
-		} else if bytes.Compare(self.sps, packet) != 0 {
-			self.spsChanged = true
-			self.sps = packet
-			if self.client != nil && self.client.DebugRtp {
-				fmt.Println("rtsp: sps changed")
+		if bytes.Equal(*dst, packet) {
+			return nil
+		}
+		*dst = bytes.Clone(packet)
+		if self.CodecData == nil {
+			if self.Sdp.MP2T {
+				self.makeCodecData()
+			} else if cd := self.h264Pair(); cd != nil {
+				self.CodecData = *cd
 			}
-		}
-
-	case naluType == 8: // pps
-		if self.client != nil && self.client.DebugRtp {
-			fmt.Println("rtsp: got pps")
-		}
-		if len(self.pps) == 0 {
-			self.pps = packet
-			self.makeCodecData()
-		} else if bytes.Compare(self.pps, packet) != 0 {
-			self.ppsChanged = true
-			self.pps = packet
-			if self.client != nil && self.client.DebugRtp {
-				fmt.Println("rtsp: pps changed")
-			}
+		} else {
+			*changed = true
 		}
 
 	case naluType == 28: // FU-A
@@ -1431,7 +1434,7 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 	// A timestamp identifies a picture only within one RTP source. Pending
 	// state, not a nonzero SSRC, tells us whether there is an owner.
 	if self.Sdp.Type == av.H264 && !self.Sdp.MP2T && len(packet) >= 12 &&
-		(len(self.au) != 0 || self.fuStarted || self.auDamaged) &&
+		(len(self.au) != 0 || self.fuStarted || self.auDamaged || self.spsChanged || self.ppsChanged || (self.haveAUSource && self.CodecData == nil)) &&
 		binary.BigEndian.Uint32(packet[8:]) != self.auSSRC {
 		if !self.validRTP(packet) {
 			return nil
@@ -1556,8 +1559,11 @@ func (self *Stream) depacketizeRTP(packet []byte) (err error) {
 				self.fuStarted = false
 				self.fuBuffer = nil
 			}
+			cd, sps, pps, sc, pc := self.CodecData, self.sps, self.pps, self.spsChanged, self.ppsChanged
 			err = self.handleH264Payload(timestamp, payload)
 			if err != nil {
+				self.CodecData, self.sps, self.pps, self.spsChanged, self.ppsChanged = cd, sps, pps, sc, pc
+				self.auCodec = nil
 				// A later NAL can fail after earlier slices have been appended.
 				// Discard the whole picture, leaving completed frames in out.
 				self.auDamaged = true
@@ -1746,8 +1752,15 @@ func (self *Client) handleBlock(block []byte) (pkt av.Packet, ok bool, err error
 		}
 	}
 
-	pkt, ok = self.popPacket(i)
-	return
+	return self.nextPacket(i)
+}
+
+// Keep the clock and codec attached to the picture until all tracks are ready.
+type probedPacket struct {
+	packet av.Packet
+	stream int
+	stamp  frameTime
+	codec  *h264parser.CodecData
 }
 
 // popPacket returns the oldest ready frame of stream i.
@@ -1770,9 +1783,6 @@ func (self *Client) popPacket(i int) (pkt av.Packet, ok bool) {
 		if s := self.timeline.tracks[i].current; s != nil {
 			ft = frameTime{s, s.at(f.ts)}
 		}
-		if self.stage == stageWaitCodecData {
-			self.probeTimes = append(self.probeTimes, ft)
-		}
 	}
 	if f.pes != nil {
 		pkt.Time, pkt.CompositionTime = stream.pes.clock.times(*f.pes)
@@ -1780,6 +1790,9 @@ func (self *Client) popPacket(i int) (pkt av.Packet, ok bool) {
 		pkt.Time = stream.time(f.ts)
 	} else if self.stage != stageWaitCodecData {
 		pkt.Time = ft.stamp(self.timeline)
+	}
+	if self.stage == stageWaitCodecData {
+		self.probed = append(self.probed, probedPacket{packet: pkt, stream: i, stamp: ft, codec: f.codec})
 	}
 	if self.DebugRtp {
 		fmt.Println("rtp: pktout", pkt.Idx, pkt.Time, len(pkt.Data))
@@ -1789,18 +1802,16 @@ func (self *Client) popPacket(i int) (pkt av.Packet, ok bool) {
 
 func (self *Client) readPacket() (av.Packet, error) {
 	if len(self.probed) > 0 {
-		pkt := self.probed[0]
-		self.probed[0] = av.Packet{}
-		self.probed = self.probed[1:]
-		if len(self.probeTimes) > 0 {
-			ft := self.probeTimes[0]
-			self.probeTimes[0] = frameTime{}
-			self.probeTimes = self.probeTimes[1:]
-			if ft.source != nil {
-				pkt.Time = ft.stamp(self.timeline)
-			}
+		p := self.probed[0]
+		if self.pendingH264(p.stream) != nil {
+			return av.Packet{}, ErrCodecDataChange
 		}
-		return pkt, nil
+		self.probed[0] = probedPacket{}
+		self.probed = self.probed[1:]
+		if p.stamp.source != nil {
+			p.packet.Time = p.stamp.stamp(self.timeline)
+		}
+		return p.packet, nil
 	}
 	var budget mediaBudget
 	for {
@@ -1828,7 +1839,7 @@ func (self *Client) readOne(timeout time.Duration) (pkt av.Packet, ok bool, size
 	}
 	// A timestamp change and marker can complete two frames at once.
 	for i := range self.streams {
-		if pkt, ok = self.popPacket(i); ok {
+		if pkt, ok, err = self.nextPacket(i); ok || err != nil {
 			return
 		}
 	}
@@ -1852,7 +1863,7 @@ func (self *Client) readOne(timeout time.Duration) (pkt av.Packet, ok bool, size
 			err = herr
 			return
 		}
-		pkt, ok = self.popPacket(p.stream)
+		pkt, ok, err = self.nextPacket(p.stream)
 		return
 	}
 	var res Response
