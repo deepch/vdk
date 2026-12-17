@@ -61,7 +61,11 @@ func muxMP2T(t *testing.T) []byte {
 
 // TestMP2T muxes H.264 and AAC into MPEG-TS, sends it as RTP payload 33
 // and expects the H.264 access units back.
-func TestMP2T(t *testing.T) {
+func TestMP2T(t *testing.T) { testMP2T(t, false) }
+
+func TestTimelineMP2T(t *testing.T) { testMP2T(t, true) }
+
+func testMP2T(t *testing.T, syncAV bool) {
 	tsdata := muxMP2T(t)
 
 	c := &Client{setupMap: []int{0}}
@@ -70,6 +74,11 @@ func TestMP2T(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.streams = []*Stream{st}
+	if syncAV {
+		c.SyncAV = true
+		c.setupIdx = []int{0}
+		c.startTimeline([]TrackSnapshot{{HasRTPTime: true, RTPTime: 90000}})
+	}
 
 	// 7 TS packets per RTP packet, as most servers send.
 	var blocks [][]byte

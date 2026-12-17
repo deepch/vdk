@@ -181,6 +181,11 @@ func TestMP2TClockEpoch(t *testing.T) {
 }
 
 func TestMP2TClockReconnectProbe(t *testing.T) {
+	t.Run("default", func(t *testing.T) { testMP2TClockReconnectProbe(t, false) })
+	t.Run("SyncAV", func(t *testing.T) { testMP2TClockReconnectProbe(t, true) })
+}
+
+func testMP2TClockReconnectProbe(t *testing.T, syncAV bool) {
 	var sessions [][]byte
 	for _, d := range []int64{1234, 999999} {
 		w := tsio.NewTSWriter(256)
@@ -193,7 +198,7 @@ func TestMP2TClockReconnectProbe(t *testing.T) {
 	uri, _ := reconnectServer(t, func(c net.Conn, n int) {
 		reconnectMedia(c, "m=video 0 RTP/AVP 33\r\na=control:v\r\n", sessions[(n-1)%2])
 	})
-	r := NewReconnect(t.Context(), uri, ReconnectOptions{InitialDelay: time.Millisecond})
+	r := NewReconnect(t.Context(), uri, ReconnectOptions{InitialDelay: time.Millisecond, SyncAV: syncAV})
 	r.EnableMP2TDecodeTime()
 	defer r.Close()
 	codecs, err := r.Streams()
@@ -336,6 +341,46 @@ func TestMP2TClockPadding(t *testing.T) {
 					t.Fatal(out)
 				}
 			})
+		}
+	}
+}
+
+// A PES packet must occupy its own replay slot so the next RTP anchor
+// cannot overwrite its DTS or signed composition offset.
+func TestTimelineMP2TClockReplay(t *testing.T) {
+	w := tsio.NewTSWriter(256)
+	first := append(clockTables(t), clockPES(t, w, 7200, 0, clockAU(mp2tSPS, mp2tPPS, mp2tIDR))...)
+	p := clockAU(mp2tP)
+	next := append(clockPES(t, w, 1800, 3600, p), clockPES(t, w, 9000, 9000, p)...)
+	pad := block(2, 33, false, 0, 123, []byte{0, 2})
+	pad[4] |= 0x20
+	data := bytes.Join([][]byte{
+		block(2, 33, false, 65535, 123, first), pad, block(2, 33, false, 1, 999, next),
+		block(1, 8, true, 1, 4000, []byte{1}),
+		// Keep probing until both PES frames and the audio packet are queued.
+		block(0, 96, false, 1, 0, udpTestSPS), block(0, 96, false, 2, 0, udpTestPPS),
+		block(0, 96, true, 3, 0, idrSlice1),
+	}, nil)
+	c := probeClient(t, data)
+	c.SyncAV, c.MP2TDecodeTime = true, true
+	st := &Stream{Sdp: sdp.Media{PayloadType: 33, MP2T: true}, client: c}
+	if err := st.makeCodecData(); err != nil {
+		t.Fatal(err)
+	}
+	c.streams = append(c.streams, st)
+	c.setupIdx = []int{0, 1, 2}
+	c.setupMap = []int{0, 1, 2}
+	c.startTimeline([]TrackSnapshot{{}, {HasRTPTime: true}, {HasRTPTime: true, RTPTime: 99999}})
+	if _, err := c.Streams(); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []struct {
+		idx         int8
+		dts, offset time.Duration
+	}{{2, 0, 80}, {2, 40, -20}, {1, 500, 0}} {
+		pkt, err := c.ReadPacket()
+		if err != nil || pkt.Idx != want.idx || pkt.Time != want.dts*time.Millisecond || pkt.CompositionTime != want.offset*time.Millisecond {
+			t.Fatal(i, pkt, err)
 		}
 	}
 }

@@ -106,6 +106,7 @@ func (c *Client) recordResponse(method string, res Response) {
 			next.sources[i] = c.streams[c.setupIdx[i]].ssrc
 		}
 		c.readRTPInfo(res.Headers.Values("RTP-Info"), next.Tracks)
+		c.startTimeline(next.Tracks)
 	}
 	c.snapshots.Store(next)
 }

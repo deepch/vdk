@@ -18,7 +18,10 @@ import (
 // errTransportUnsupported is the server's 461 answer to a SETUP.
 var errTransportUnsupported = errors.New("rtsp: 461 Unsupported Transport")
 
-// udpPacket is one RTP datagram of a stream.
+// A separate 2 MiB maximum prevents control traffic from displacing RTP.
+const maxUDPReports = 32
+
+// udpPacket is one RTP or RTCP datagram of a stream.
 type udpPacket struct {
 	stream int
 	data   []byte
@@ -29,12 +32,13 @@ type udpPacket struct {
 type udpTransport struct {
 	server     net.IP // packets from other hosts are dropped
 	packets    chan udpPacket
-	errc       chan error // control or RTP reader failed
+	reports    chan udpPacket // optional, bounded independently of media
+	errc       chan error     // control or RTP reader failed
 	done       chan struct{}
 	once       sync.Once
 	wg         sync.WaitGroup
 	conns      []*net.UDPConn
-	rtpReaders []*net.UDPConn
+	rtpReaders []*net.UDPConn // also RTCP readers when reports are enabled
 	retryPlay  bool
 
 	mu   sync.Mutex
@@ -74,7 +78,7 @@ func (t *udpTransport) listenPair() (rtp, rtcp *net.UDPConn, err error) {
 	return nil, nil, fmt.Errorf("rtsp: no free UDP port pair: %w", err)
 }
 
-// start reads RTP of stream i from rtp and drops RTCP. serverRTP and
+// start reads RTP of stream i from rtp and optionally queues RTCP. serverRTP and
 // serverRTCP, when known, get one packet each so that a NAT in front of
 // the client opens (as ffmpeg does).
 func (t *udpTransport) start(i int, rtp, rtcp *net.UDPConn, serverRTP, serverRTCP int) {
@@ -97,6 +101,9 @@ func (t *udpTransport) start(i int, rtp, rtcp *net.UDPConn, serverRTP, serverRTC
 		t.mu.Unlock()
 	}
 	t.rtpReaders = append(t.rtpReaders, rtp)
+	if t.reports != nil {
+		t.rtpReaders = append(t.rtpReaders, rtcp)
+	}
 	t.wg.Add(2)
 	go t.read(i, rtp, true)
 	go t.read(i, rtcp, false)
@@ -107,7 +114,7 @@ func (t *udpTransport) read(i int, c *net.UDPConn, isRTP bool) {
 	buf := make([]byte, 65536)
 	for {
 		n, from, err := c.ReadFromUDP(buf)
-		if ne, ok := err.(net.Error); isRTP && ok && ne.Timeout() {
+		if ne, ok := err.(net.Error); (isRTP || t.reports != nil) && ok && ne.Timeout() {
 			// The retry interrupted this reader. Drain the socket before
 			// placing a boundary in the same FIFO as the previous media.
 			if err := discardRTP(c, buf); err != nil {
@@ -129,7 +136,17 @@ func (t *udpTransport) read(i int, c *net.UDPConn, isRTP bool) {
 			}
 			return // closed
 		}
-		if !isRTP || !from.IP.Equal(t.server) {
+		if !from.IP.Equal(t.server) {
+			continue
+		}
+		if !isRTP {
+			// A full control queue must never stall media or renew an RTP timeout.
+			if len(t.reports) < cap(t.reports) {
+				select {
+				case t.reports <- udpPacket{stream: i, data: append([]byte(nil), buf[:n]...)}:
+				default:
+				}
+			}
 			continue
 		}
 		select {
@@ -158,7 +175,7 @@ func discardRTP(c *net.UDPConn, buf []byte) error {
 	return fmt.Errorf("RTP still arriving after rejected PLAY")
 }
 
-// discardBeforePlay drains queued packets and synchronizes with each RTP
+// discardBeforePlay drains queued packets and synchronizes with each active
 // reader before retrying PLAY. A channel-only drain can miss a datagram
 // still in the socket or a reader blocked on a full queue.
 func (t *udpTransport) discardBeforePlay(deadline time.Time) error {
@@ -185,6 +202,9 @@ func (t *udpTransport) discardBeforePlay(deadline time.Time) error {
 		case <-t.done:
 			return net.ErrClosed
 		}
+	}
+	for n := len(t.reports); n > 0; n-- {
+		<-t.reports
 	}
 	return nil
 }
