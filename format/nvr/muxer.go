@@ -132,9 +132,9 @@ func (m *Muxer) WritePacket(pkt av.Packet) (err error) {
 
 	limit := time.Duration(m.limit) * time.Second
 	track := m.tracks[pkt.Idx]
-	if key && track.seen && track.missingDuration {
+	if key && track.missingDuration {
 		// The next keyframe delimits the previous untimed video sample.
-		m.dur = max(m.dur, pkt.Time-track.first)
+		m.dur = max(m.dur, pkt.Time-m.pstart)
 	}
 	rotate := m.started && key && m.dur >= limit
 	if !m.hasVideo && m.started {
@@ -173,8 +173,8 @@ func (m *Muxer) WritePacket(pkt av.Packet) (err error) {
 }
 
 type trackTime struct {
-	seen, missingDuration bool
-	first, elapsed        time.Duration
+	missingDuration bool
+	elapsed         time.Duration
 }
 
 func (m *Muxer) resetTime() {
@@ -197,15 +197,11 @@ func (m *Muxer) recordTime(pkt av.Packet) {
 			}
 		}
 	}
-	// Parallel streams share playback time. Keep gaps in each stream's
-	// timestamps, falling back to packet durations for untimed streams.
+	// Use the segment origin so late starts and pauses count on every track.
+	// Accumulate durations independently when timestamps stay at the origin.
 	track := &m.tracks[pkt.Idx]
-	if !track.seen {
-		track.seen = true
-		track.first = pkt.Time
-	}
-	if pkt.Time > track.first {
-		track.elapsed = pkt.Time - track.first
+	if pkt.Time > m.pstart {
+		track.elapsed = pkt.Time - m.pstart
 	}
 	track.missingDuration = d <= 0
 	track.elapsed += max(d, 0)

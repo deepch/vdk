@@ -184,3 +184,39 @@ func TestUntimedAudio(t *testing.T) {
 		t.Fatalf("events %+v", *events)
 	}
 }
+
+func TestDelayedAAC(t *testing.T) {
+	m, events := recorder(t, MP4, 10, aac(t), aac(t))
+	for idx, start := range []time.Duration{0, 5 * time.Second} {
+		packet(t, m, int8(idx), start, au, false)
+		packet(t, m, int8(idx), start+au, au, false)
+	}
+	if err := m.WriteTrailer(); err != nil {
+		t.Fatal(err)
+	}
+	want := 5*time.Second + 2*au
+	if len(*events) != 2 || (*events)[1].dur != want {
+		t.Fatalf("want close duration %v, got %+v", want, *events)
+	}
+}
+
+func TestDelayedAACAcrossRotation(t *testing.T) {
+	m, events := recorder(t, MP4, 10, aac(t), aac(t))
+	const start = 20 * time.Second
+	packet(t, m, 0, start, 0, false)
+	packet(t, m, 1, start+5*time.Second, 0, false)
+	packet(t, m, 1, start+7*time.Second, 0, false)
+	// At the limit the other track resumes and starts a fresh segment.
+	packet(t, m, 0, start+10*time.Second, 0, false)
+	packet(t, m, 1, start+13*time.Second, 0, false)
+	if err := m.WriteTrailer(); err != nil {
+		t.Fatal(err)
+	}
+	e := *events
+	if len(e) != 4 || !e[0].open || e[0].dur != 0 ||
+		e[1] != (event{false, "20000-27000-7021.mp4", 7*time.Second + au}) ||
+		!e[2].open || e[2].dur != 0 ||
+		e[3] != (event{false, "30000-33000-3021.mp4", 3*time.Second + au}) {
+		t.Fatalf("events %+v", e)
+	}
+}
