@@ -15,15 +15,16 @@ type Stream struct {
 	client *Client
 
 	// h264 and h265
-	fuStarted  bool
-	fuNextSeq  uint16 // H264 FU-A only
-	fuSSRC     uint32 // H264 FU-A only
-	fuBuffer   []byte
-	vps        []byte // h265 only
-	sps        []byte
-	pps        []byte
-	spsChanged bool
-	ppsChanged bool
+	fuStarted    bool
+	fuNextSeq    uint16 // H264 FU-A only
+	haveAUSource bool
+	auSSRC       uint32 // H.264 source of pending slices, fragments or damage
+	fuBuffer     []byte
+	vps          []byte // h265 only
+	sps          []byte
+	pps          []byte
+	spsChanged   bool
+	ppsChanged   bool
 
 	// MPEG-TS payload (RFC 2250): demuxes the H.264 video out of it
 	mp2t *ts.Demuxer
@@ -104,4 +105,26 @@ func (self *Stream) flushTimedAU(stamp *pesStamp) {
 	self.out = append(self.out, frame{data: b, ts: self.auTS, key: self.auKey, pes: stamp})
 	self.au = self.au[:0]
 	self.auKey = false
+}
+
+// handleNewSource validates a new source in isolation. Keep completed frames
+// queued and only replace the pending assembly after successful parsing.
+func (stream *Stream) handleNewSource(p []byte) error {
+	candidate := *stream
+	candidate.resetAssembly()
+	if err := candidate.depacketizeRTP(p); err != nil {
+		return err
+	}
+	// Keep the shared SSRC pointer and transport configuration immutable.
+	stream.CodecData = candidate.CodecData
+	stream.vps, stream.sps, stream.pps = candidate.vps, candidate.sps, candidate.pps
+	stream.spsChanged, stream.ppsChanged = candidate.spsChanged, candidate.ppsChanged
+	stream.fuStarted, stream.fuBuffer = candidate.fuStarted, candidate.fuBuffer
+	stream.fuNextSeq, stream.auSSRC = candidate.fuNextSeq, candidate.auSSRC
+	stream.haveAUSource = candidate.haveAUSource
+	stream.auDamaged = candidate.auDamaged
+	stream.au, stream.auTS, stream.auKey = candidate.au, candidate.auTS, candidate.auKey
+	stream.aacPartial = candidate.aacPartial
+	stream.out = append(stream.out, candidate.out...)
+	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"time"
 
+	"github.com/deepch/vdk/av"
 	"github.com/pion/rtcp"
 )
 
@@ -66,6 +67,7 @@ func (c *Client) startTimeline(tracks []TrackSnapshot) {
 }
 
 func (s *Stream) resetAssembly() {
+	s.haveAUSource = false
 	s.fuStarted = false
 	s.fuBuffer = nil
 	s.au = nil
@@ -130,6 +132,17 @@ func (l *timeline) anchor(s *sourceClock, p senderPoint) {
 
 func (c *Client) media(i int, p []byte) error {
 	stream := c.streams[i]
+	// A continuation cannot establish a source. Ignore it before committing
+	// assembly, SSRC, the synchronized clock or progress on the media timeout.
+	// Keep same-source loss handling (including marker processing) unchanged.
+	if stream.Sdp.Type == av.H264 && !stream.Sdp.MP2T && len(p) >= 12 &&
+		(!stream.haveAUSource || stream.auSSRC != binary.BigEndian.Uint32(p[8:])) {
+		payload, err := rtpPayload(p)
+		if err == nil && len(payload) >= 2 && payload[0]&31 == 28 && payload[1]&0x80 == 0 {
+			c.ignoredFU = true
+			return nil
+		}
+	}
 	l := c.timeline
 	if l == nil || len(p) < 12 {
 		return stream.handleRtpPacket(p)
@@ -161,20 +174,9 @@ func (c *Client) media(i int, p []byte) error {
 	// assembly and clock intact until the depacketizer accepts the packet.
 	now := time.Now()
 	if s != nil && s.id != id {
-		candidate := *stream
-		candidate.resetAssembly()
-		if err := candidate.handleRtpPacket(p); err != nil {
+		if err := stream.handleNewSource(p); err != nil {
 			return err
 		}
-		// Keep the shared SSRC pointer and transport configuration immutable.
-		stream.CodecData = candidate.CodecData
-		stream.vps, stream.sps, stream.pps = candidate.vps, candidate.sps, candidate.pps
-		stream.spsChanged, stream.ppsChanged = candidate.spsChanged, candidate.ppsChanged
-		stream.fuStarted, stream.fuBuffer = candidate.fuStarted, candidate.fuBuffer
-		stream.fuNextSeq, stream.fuSSRC = candidate.fuNextSeq, candidate.fuSSRC
-		stream.auDamaged = candidate.auDamaged
-		stream.au, stream.auTS, stream.auKey = candidate.au, candidate.auTS, candidate.auKey
-		stream.aacPartial, stream.out = candidate.aacPartial, candidate.out
 	} else if err := stream.handleRtpPacket(p); err != nil {
 		return err
 	}
@@ -257,6 +259,13 @@ type mediaBudget struct {
 }
 
 func (b *mediaBudget) remaining(c *Client) time.Duration {
+	if c.timeline == nil {
+		if !c.ignoredFU || b.deadline.IsZero() {
+			b.deadline = time.Now().Add(c.RtspTimeout)
+			return c.RtspTimeout
+		}
+		return time.Until(b.deadline)
+	}
 	if b.deadline.IsZero() || b.received != c.timeline.received {
 		b.deadline = time.Now().Add(c.RtspTimeout)
 		b.received = c.timeline.received

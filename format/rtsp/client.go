@@ -73,6 +73,7 @@ type Client struct {
 	// with packet reads. See TIMELINE.md for fallback and limitations.
 	SyncAV     bool
 	timeline   *timeline
+	ignoredFU  bool // last transport message was a foreign H.264 continuation
 	probeTimes []frameTime
 
 	reconnect bool
@@ -234,10 +235,7 @@ func (self *Client) probe() error {
 		if n >= 4096 || timeout <= 0 {
 			return fmt.Errorf("rtsp: codec probe limit exceeded")
 		}
-		if self.RtspTimeout > 0 && self.RtspTimeout < timeout {
-			timeout = self.RtspTimeout
-		}
-		if self.timeline != nil && self.RtspTimeout > 0 {
+		if self.RtspTimeout > 0 {
 			timeout = min(timeout, budget.remaining(self))
 			if timeout <= 0 {
 				return os.ErrDeadlineExceeded
@@ -1430,6 +1428,20 @@ func rtpPayload(packet []byte) ([]byte, error) {
 }
 
 func (self *Stream) handleRtpPacket(packet []byte) (err error) {
+	// A timestamp identifies a picture only within one RTP source. Pending
+	// state, not a nonzero SSRC, tells us whether there is an owner.
+	if self.Sdp.Type == av.H264 && !self.Sdp.MP2T && len(packet) >= 12 &&
+		(len(self.au) != 0 || self.fuStarted || self.auDamaged) &&
+		binary.BigEndian.Uint32(packet[8:]) != self.auSSRC {
+		if !self.validRTP(packet) {
+			return nil
+		}
+		return self.handleNewSource(packet)
+	}
+	return self.depacketizeRTP(packet)
+}
+
+func (self *Stream) depacketizeRTP(packet []byte) (err error) {
 	if self.isCodecDataChange() {
 		err = ErrCodecDataChange
 		return
@@ -1536,9 +1548,10 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 			err = self.handleH265Payload(payload)
 		} else {
 			seq := binary.BigEndian.Uint16(packet[2:4])
-			ssrc := binary.BigEndian.Uint32(packet[8:12])
+			self.haveAUSource = true
+			self.auSSRC = binary.BigEndian.Uint32(packet[8:12])
 			// Only consecutive FU-A packets from one source can form a NAL.
-			if self.fuStarted && (seq != self.fuNextSeq || ssrc != self.fuSSRC ||
+			if self.fuStarted && (seq != self.fuNextSeq ||
 				len(payload) < 2 || payload[0]&0x1f != 28) {
 				self.fuStarted = false
 				self.fuBuffer = nil
@@ -1556,7 +1569,6 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 			}
 			if self.fuStarted {
 				self.fuNextSeq = seq + 1
-				self.fuSSRC = ssrc
 			}
 		}
 		if err != nil {
@@ -1793,7 +1805,7 @@ func (self *Client) readPacket() (av.Packet, error) {
 	var budget mediaBudget
 	for {
 		timeout := self.RtspTimeout
-		if self.timeline != nil && timeout > 0 {
+		if timeout > 0 {
 			timeout = budget.remaining(self)
 			if timeout <= 0 {
 				return av.Packet{}, os.ErrDeadlineExceeded
@@ -1809,6 +1821,8 @@ func (self *Client) readPacket() (av.Packet, error) {
 // readOne drains a pending frame or consumes one transport message.
 // Return the input size so probing also accounts for incomplete frames.
 func (self *Client) readOne(timeout time.Duration) (pkt av.Packet, ok bool, size int, err error) {
+	limited := self.timeline != nil || self.ignoredFU
+	self.ignoredFU = false
 	if self.reconnect && self.conn.ctx.Err() != nil {
 		return pkt, false, 0, self.conn.ctx.Err()
 	}
@@ -1851,8 +1865,13 @@ func (self *Client) readOne(timeout time.Duration) (pkt av.Packet, ok bool, size
 			return
 		}
 	} else {
-		if self.timeline != nil && timeout > 0 {
-			defer self.conn.limitReads(time.Now().Add(timeout))()
+		if limited && timeout > 0 {
+			previous := self.conn.readLimit
+			deadline := time.Now().Add(timeout)
+			if previous.IsZero() || deadline.Before(previous) {
+				defer func() { self.conn.readLimit = previous }()
+				defer self.conn.limitReads(deadline)()
+			}
 		}
 		if res, err = self.readWire(); err != nil || len(res.Block) == 0 {
 			return
