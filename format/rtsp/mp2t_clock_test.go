@@ -279,3 +279,63 @@ func TestMP2TClockDefault(t *testing.T) {
 		t.Fatal(out)
 	}
 }
+
+func TestMP2TClockPadding(t *testing.T) {
+	for _, transport := range []string{"TCP", "UDP"} {
+		for _, tc := range []struct {
+			name       string
+			first, pad uint16
+			want       int
+		}{
+			{"continuous", 1, 2, 2},
+			{"wrap", 65535, 0, 2},
+			{"gap", 1, 3, 1},
+			{"invalid", 1, 2, 1},
+			{"SSRC", 1, 2, 0},
+		} {
+			t.Run(transport+"/"+tc.name, func(t *testing.T) {
+				c := clockClient(t)
+				c.bitrate = newBitrateWindow()
+				if transport == "UDP" {
+					c.udp = newUDPTransport(net.IPv4(192, 0, 2, 1))
+				}
+				w := tsio.NewTSWriter(256)
+				p := clockAU(mp2tP)
+				first := append(clockTables(t), clockPES(t, w, 900, 0, p)...)
+				if _, ok, err := readRTPBlock(c, block(0, 33, false, tc.first, 0, first)); err != nil || ok {
+					t.Fatal(ok, err)
+				}
+				pad := block(0, 33, false, tc.pad, 0, []byte{0, 2})
+				pad[4] |= 0x20
+				if tc.name == "invalid" {
+					pad[len(pad)-1] = 3
+				}
+				if tc.name == "SSRC" {
+					pad[15] = 1
+				}
+				if _, ok, err := readRTPBlock(c, pad); ok || (err != nil) != (tc.name == "invalid") {
+					t.Fatal(ok, err)
+				}
+				if n := bitrateSinceFirst(c, time.Second); n != int64(len(first)*8) {
+					t.Fatalf("bitrate %d", n)
+				}
+				// A source switch needs fresh tables, even if the old SSRC returns.
+				next := append(clockPES(t, w, 3600, 3600, p), clockPES(t, w, 7200, 7200, p)...)
+				pkt, ok, err := readRTPBlock(c, block(0, 33, false, tc.pad+1, 0, next))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var out []av.Packet
+				for ; ok; pkt, ok = c.popPacket(0) {
+					out = append(out, pkt)
+				}
+				if len(out) != tc.want {
+					t.Fatalf("got %d AUs, want %d", len(out), tc.want)
+				}
+				if tc.want == 2 && (out[0].CompositionTime != 10*time.Millisecond || out[1].Time != 40*time.Millisecond) {
+					t.Fatal(out)
+				}
+			})
+		}
+	}
+}

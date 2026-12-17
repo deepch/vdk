@@ -1439,7 +1439,8 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 	}
 	// Padding-only RTP carries no media. Without padding, preserve codec
 	// validation of empty input (for example, missing AAC AU headers).
-	if len(payload) == 0 && packet[0]&0x20 != 0 {
+	// Timed MP2T still tracks sequence and SSRC on padding-only packets.
+	if len(payload) == 0 && packet[0]&0x20 != 0 && self.pes == nil {
 		return nil
 	}
 	// Count valid RTP payload even if the codec rejects it.
