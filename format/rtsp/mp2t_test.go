@@ -28,9 +28,8 @@ func TestSDPMP2T(t *testing.T) {
 	}
 }
 
-// TestMP2T muxes H.264 and AAC into MPEG-TS, sends it as RTP payload 33
-// and expects the H.264 access units back.
-func TestMP2T(t *testing.T) {
+func muxMP2T(t *testing.T) []byte {
+	t.Helper()
 	h264, err := h264parser.NewCodecDataFromSPSAndPPS(mp2tSPS, mp2tPPS)
 	if err != nil {
 		t.Fatal(err)
@@ -57,11 +56,17 @@ func TestMP2T(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	tsdata := buf.Bytes()
+	return buf.Bytes()
+}
+
+// TestMP2T muxes H.264 and AAC into MPEG-TS, sends it as RTP payload 33
+// and expects the H.264 access units back.
+func TestMP2T(t *testing.T) {
+	tsdata := muxMP2T(t)
 
 	c := &Client{setupMap: []int{0}}
 	st := &Stream{Sdp: sdp.Media{PayloadType: 33, MP2T: true}, client: c}
-	if err = st.makeCodecData(); err != nil {
+	if err := st.makeCodecData(); err != nil {
 		t.Fatal(err)
 	}
 	c.streams = []*Stream{st}
