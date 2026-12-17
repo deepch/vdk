@@ -1,6 +1,7 @@
 package rtsp
 
 import (
+	"math"
 	"time"
 
 	"github.com/deepch/vdk/av"
@@ -31,7 +32,7 @@ func (s *Stream) audioDuration(pt byte, data []byte) time.Duration {
 // Keep the exact RTP step separately: converting a truncated duration
 // back to ticks loses a sample at common rates such as 48 kHz.
 func aacTiming(m sdp.Media, ticks int64) (time.Duration, uint32) {
-	if ticks < 0 {
+	if ticks < 0 || uint64(ticks) > math.MaxInt32 {
 		return 0, 0
 	}
 	var asc time.Duration
@@ -47,9 +48,13 @@ func aacTiming(m sdp.Media, ticks int64) (time.Duration, uint32) {
 			}
 			asc = time.Duration(samples) * time.Second / time.Duration(c.SampleRate)
 			if m.TimeScale > 0 && int64(m.TimeScale) <= 1<<32-1 {
-				n := int64(samples) * int64(m.TimeScale)
-				if n%int64(c.SampleRate) == 0 {
-					step = uint32(n / int64(c.SampleRate))
+				n := uint64(samples) * uint64(m.TimeScale)
+				rate := uint64(c.SampleRate)
+				if n%rate == 0 {
+					if n/rate > math.MaxInt32 {
+						return 0, 0
+					}
+					step = uint32(n / rate)
 				}
 			}
 		}

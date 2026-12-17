@@ -2,7 +2,9 @@ package rtsp
 
 import (
 	"bytes"
+	"math"
 	"net"
+	"strconv"
 	"testing"
 	"time"
 
@@ -125,6 +127,46 @@ func TestAACAggregateTiming(t *testing.T) {
 			want := time.Duration(index*tt.step) * time.Second / 48000
 			if !ok || p.Time != want || p.Duration != tt.duration || p.CompositionTime != 0 || len(p.Data) != 1 || p.Data[0] != byte(i+1) {
 				t.Fatalf("%s AU %d: %+v want time %v duration %v", tt.params, i, p, want, tt.duration)
+			}
+		}
+	}
+}
+
+func TestAACStepBounds(t *testing.T) {
+	for _, tt := range []struct {
+		ticks uint64
+		delta byte
+		valid bool
+	}{
+		{math.MaxUint32, 0, false}, {math.MaxUint32, 2, false},
+		{math.MaxInt32, 0, true}, {math.MaxInt32 + 1, 0, false},
+		{math.MaxInt32 / 3, 2, true}, {math.MaxInt32/3 + 1, 2, false},
+		{math.MaxInt32 / 8, 7, true}, {math.MaxInt32/8 + 1, 7, false},
+		{1 << 30, 7, false}, // uint32 multiplication would silently wrap to zero.
+	} {
+		_, m, _, ticks := sdp.ParseWithDurations("m=audio 0 RTP/AVP 97\na=rtpmap:97 MPEG4-GENERIC/48000/2\na=fmtp:97 config=2990;constantDuration=" + strconv.FormatUint(tt.ticks, 10))
+		s := &Stream{Sdp: m[0]}
+		s.aacDuration, s.aacStep = aacTiming(s.Sdp, ticks[0])
+		c := Client{streams: []*Stream{s}, setupMap: []int{0}}
+		if tt.ticks > math.MaxInt32 && (s.aacStep != 0 || s.aacDuration != 0) {
+			t.Fatalf("untrusted step %d accepted", tt.ticks)
+		}
+		// First index 7 is not a delta. A late invalid gap affects the whole packet.
+		rtp := block(0, 97, true, 65535, 0xfffffe00, []byte{0, 48, 0, 15, 0, 8, 0, 8 | tt.delta, 1, 2, 3})[4:]
+		if err := s.handleRtpPacket(rtp); err != nil {
+			t.Fatal(err)
+		}
+		step, dur := tt.ticks, time.Duration(0)
+		if tt.valid {
+			dur = time.Duration(step) * time.Second / 48000
+		} else {
+			step = 1024
+		}
+		for i, index := range []uint64{0, 1, 2 + uint64(tt.delta)} {
+			p, ok := c.popPacket(0)
+			want := time.Duration(index*step) * time.Second / 48000
+			if !ok || p.Time != want || p.Duration != dur {
+				t.Errorf("%+v AU %d got %v/%v want %v/%v", tt, i, p.Time, p.Duration, want, dur)
 			}
 		}
 	}
