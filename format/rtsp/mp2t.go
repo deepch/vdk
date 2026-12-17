@@ -16,8 +16,12 @@ import (
 
 // useMP2T switches the stream to MPEG-TS depacketization.
 func (self *Stream) useMP2T() {
-	self.mp2t = ts.NewDemuxer(nil)
-	self.mp2t.AnnexB = true
+	if self.client != nil && self.client.MP2TDecodeTime {
+		self.pes = &timedMP2T{}
+	} else {
+		self.mp2t = ts.NewDemuxer(nil)
+		self.mp2t.AnnexB = true
+	}
 	self.Sdp.Type = av.H264
 	self.Sdp.TimeScale = 90000
 }
