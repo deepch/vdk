@@ -8,6 +8,7 @@ import (
 	"net/textproto"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -81,7 +82,11 @@ func TestTimelineCompound(t *testing.T) {
 			t.Fatal(p)
 		}
 		for i, want := range []time.Duration{0, 750 * time.Millisecond, time.Second, 900 * time.Millisecond} {
-			if p[i].Time != want || p[i].CompositionTime != 0 || p[i].Duration != 0 {
+			var duration time.Duration
+			if i == 1 && rate == 8000 {
+				duration = time.Second / 8000
+			}
+			if p[i].Time != want || p[i].CompositionTime != 0 || p[i].Duration != duration {
 				t.Fatal(i, p[i])
 			}
 		}
@@ -340,6 +345,132 @@ func TestTimelineReconnectNegative(t *testing.T) {
 		p, err := r.ReadPacket()
 		if err != nil || p.Time != time.Duration(want)*time.Millisecond {
 			t.Fatal(i, p, err)
+		}
+	}
+}
+
+func TestTimelineRejectedSource(t *testing.T) {
+	for _, udp := range []bool{false, true} {
+		for _, skip := range []bool{true, false} {
+			synctest.Test(t, func(t *testing.T) {
+				c := timelineClient()
+				c.SkipErrRtpBlock = skip
+				c.RtspTimeout = time.Second
+				c.streams[0].ssrc = new(atomic.Uint64)
+				p := &playback{blocks: make(chan []byte, 4)}
+				c.conn = &connWithTimeout{}
+				c.conn.playback.Store(p)
+				if udp {
+					c.udp = newUDPTransport(net.IPv4(127, 0, 0, 1))
+					defer c.udp.close()
+				}
+				send := func(b []byte) {
+					if udp {
+						c.udp.packets <- udpPacket{data: b[4:]}
+					} else {
+						p.blocks <- b
+					}
+				}
+				send(block(0, 96, true, 1, 0, idrSlice1))
+				if _, err := c.readPacket(); err != nil {
+					t.Fatal(err)
+				}
+				clock := c.timeline.tracks[0].current
+				go func() {
+					for i := 1; i <= 3; i++ {
+						time.Sleep(300 * time.Millisecond)
+						b := block(0, 96, true, uint16(i+1), uint32(i), []byte{1})
+						switch i {
+						case 2:
+							b[4] |= 0x20
+							b[len(b)-1] = 2 // excessive padding
+						case 3:
+							b = block(0, 96, true, 4, 3, pSlice)
+							b[4] = 0 // wrong RTP version
+						}
+						b[15] = byte(i)
+						send(b)
+						if !skip {
+							return
+						}
+					}
+				}()
+				start := time.Now()
+				_, err := c.readPacket()
+				var timeout udpTimeout
+				expired := errors.Is(err, os.ErrDeadlineExceeded)
+				if udp {
+					expired = errors.As(err, &timeout)
+				}
+				if skip && (!expired || time.Since(start) != time.Second) {
+					t.Errorf("deadline %v after %v", err, time.Since(start))
+				}
+				if !skip && (err == nil || expired) {
+					t.Fatal(err)
+				}
+				if c.timeline.tracks[0].current != clock || c.timeline.received != 1 || c.streams[0].ssrc.Load() != 1<<32 {
+					t.Fatal("rejected RTP changed source or budget")
+				}
+				send(block(0, 96, true, 5, 90000, pSlice))
+				if pkt, err := c.readPacket(); err != nil || pkt.Time != time.Second {
+					t.Fatal(pkt, err)
+				}
+				next := block(0, 96, true, 6, 123, pSlice)
+				next[15] = 1
+				send(next)
+				if _, err := c.readPacket(); err != nil || c.timeline.tracks[0].current.id != 1 || c.streams[0].ssrc.Load() != 1<<32|1 {
+					t.Fatal("source switch", err)
+				}
+			})
+		}
+	}
+}
+
+func TestRejectedRTPSource(t *testing.T) {
+	for _, syncAV := range []bool{false, true} {
+		c := testClient()
+		if syncAV {
+			c = timelineClient()
+		}
+		c.streams[0].ssrc = new(atomic.Uint64)
+		c.SkipErrRtpBlock = true
+		bad := block(0, 96, true, 1, 123, []byte{1})
+		bad[15] = 7
+		feed(t, c, bad)
+		if c.streams[0].ssrc.Load() != 0 || syncAV && (!c.timeline.start.IsZero() || c.timeline.received != 0) {
+			t.Fatal("invalid first source")
+		}
+		feed(t, c, block(0, 96, true, 2, 0, idrSlice1))
+		bad[15] = 0
+		feed(t, c, bad)
+		if syncAV && (c.timeline.tracks[0].current.last != 0 || c.timeline.received != 1) {
+			t.Fatal("invalid timestamp advanced clock")
+		}
+	}
+}
+
+func TestTimelineDamagedSourceSwitch(t *testing.T) {
+	for _, udp := range []bool{false, true} {
+		c := timelineClient()
+		c.SkipErrRtpBlock = true
+		if udp {
+			c.udp = newUDPTransport(net.IPv4(127, 0, 0, 1))
+			defer c.udp.close()
+		}
+		if _, ok, err := readRTPBlock(c, block(0, h264PT, true, 1, 0, idrSlice1)); err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		if _, ok, err := readRTPBlock(c, block(0, h264PT, true, 2, 100, []byte{1})); err != nil || ok || !c.streams[0].auDamaged {
+			t.Fatal("expected damaged picture", ok, err)
+		}
+		// The new source starts at the same timestamp as the damaged picture.
+		for i, slice := range [][]byte{idrSlice1, idrSlice2} {
+			b := block(0, h264PT, i == 1, uint16(i+1), 100, slice)
+			b[15] = 1
+			pkt, ok, err := readRTPBlock(c, b)
+			if err != nil || ok != (i == 1) || c.streams[0].auDamaged || ok && !bytes.Equal(pkt.Data, avcc(idrSlice1, idrSlice2)) {
+				t.Fatalf("slice %d: %+v, %v", i, pkt, err)
+			}
 		}
 	}
 }

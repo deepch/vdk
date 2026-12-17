@@ -55,7 +55,7 @@ func (c *Client) startTimeline(tracks []TrackSnapshot) {
 	c.timeline = &timeline{tracks: make([]trackClock, len(c.streams))}
 	for idx, i := range c.setupIdx {
 		s := c.streams[i]
-		if s.mp2t != nil {
+		if s.Sdp.MP2T {
 			continue
 		}
 		s.resetAssembly()
@@ -70,6 +70,7 @@ func (s *Stream) resetAssembly() {
 	s.fuBuffer = nil
 	s.au = nil
 	s.auKey = false
+	s.auDamaged = false
 	s.aacPartial = aacFragmentState{}
 	s.out = nil
 }
@@ -129,34 +130,62 @@ func (l *timeline) anchor(s *sourceClock, p senderPoint) {
 
 func (c *Client) media(i int, p []byte) error {
 	stream := c.streams[i]
-	if l := c.timeline; l != nil && len(p) >= 12 {
-		if stream.mp2t == nil && stream.timeScale() > 0 && !l.observe(i, stream, p, time.Now()) {
-			return nil
+	l := c.timeline
+	if l == nil || len(p) < 12 {
+		return stream.handleRtpPacket(p)
+	}
+	// Match UDP admission before allowing an interleaved packet to
+	// change the synchronized source or renew the media deadline.
+	if !stream.validRTP(p) {
+		return nil
+	}
+	if stream.Sdp.MP2T || stream.timeScale() <= 0 {
+		if err := stream.handleRtpPacket(p); err != nil {
+			return err
 		}
 		l.received++
+		return nil
 	}
-	return stream.handleRtpPacket(p)
-}
-
-func (l *timeline) observe(i int, stream *Stream, p []byte, now time.Time) bool {
 	t := &l.tracks[i]
 	id := binary.BigEndian.Uint32(p[8:])
 	ts := binary.BigEndian.Uint32(p[4:])
 	s := t.current
+	if t.retired && id == t.previous {
+		return nil
+	}
+	if s == nil && t.info.HasSeq && int16(binary.BigEndian.Uint16(p[2:])-t.info.Seq) < 0 {
+		return nil
+	}
+
+	// A candidate source needs fresh fragment buffers. Keep the active
+	// assembly and clock intact until the depacketizer accepts the packet.
+	now := time.Now()
+	if s != nil && s.id != id {
+		candidate := *stream
+		candidate.resetAssembly()
+		if err := candidate.handleRtpPacket(p); err != nil {
+			return err
+		}
+		// Keep the shared SSRC pointer and transport configuration immutable.
+		stream.CodecData = candidate.CodecData
+		stream.vps, stream.sps, stream.pps = candidate.vps, candidate.sps, candidate.pps
+		stream.spsChanged, stream.ppsChanged = candidate.spsChanged, candidate.ppsChanged
+		stream.fuStarted, stream.fuBuffer = candidate.fuStarted, candidate.fuBuffer
+		stream.fuNextSeq, stream.fuSSRC = candidate.fuNextSeq, candidate.fuSSRC
+		stream.auDamaged = candidate.auDamaged
+		stream.au, stream.auTS, stream.auKey = candidate.au, candidate.auTS, candidate.auKey
+		stream.aacPartial, stream.out = candidate.aacPartial, candidate.out
+	} else if err := stream.handleRtpPacket(p); err != nil {
+		return err
+	}
+	l.received++
 	if s == nil || s.id != id {
-		if t.retired && id == t.previous {
-			return false
-		}
-		if s == nil && t.info.HasSeq && int16(binary.BigEndian.Uint16(p[2:])-t.info.Seq) < 0 {
-			return false
-		}
 		if l.start.IsZero() {
 			l.start = now
 		}
 		base := now.Sub(l.start)
 		if s != nil {
 			t.previous, t.retired = s.id, true
-			stream.resetAssembly()
 			base = max(base, s.high+s.offset-l.local)
 		}
 		s = &sourceClock{
@@ -185,7 +214,7 @@ func (l *timeline) observe(i int, stream *Stream, p []byte, now time.Time) bool 
 		s.ticks += int64(int32(ts - s.last))
 		s.last = ts
 	}
-	return true
+	return nil
 }
 
 // Probe stores the unwrapped position, so reports seen during codec

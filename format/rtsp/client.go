@@ -1453,7 +1453,11 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 	}
 	timestamp := binary.BigEndian.Uint32(packet[4:8])
 	if self.ssrc != nil {
-		self.ssrc.Store(1<<32 | uint64(binary.BigEndian.Uint32(packet[8:12])))
+		defer func() {
+			if err == nil {
+				self.ssrc.Store(1<<32 | uint64(binary.BigEndian.Uint32(packet[8:12])))
+			}
+		}()
 	}
 	// Padding-only RTP carries no media. Without padding, preserve codec
 	// validation of empty input (for example, missing AAC AU headers).
