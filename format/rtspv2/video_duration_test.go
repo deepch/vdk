@@ -50,7 +50,40 @@ func TestVideoDuration(t *testing.T) {
 							send(seq, ts, source, tc.single, ms)
 						}
 					}
+					stride := uint16(1)
+					if fragmented {
+						stride = 2
+					}
+					for _, mode := range []string{"duplicate", "rate", "loss"} {
+						c = newTestClient(tc.codec)
+						seq = 99
+						frame(id, 6000, 0)
+						frame(id, 0, 0)
+						frame(id, 3600, 40)
+						switch mode {
+						case "duplicate":
+							seq -= stride
+							frame(id, 3600, 0)
+							frame(id, 7200, 40)
+						case "rate":
+							frame(id, 14400, 120)
+						case "loss":
+							seq += stride
+							frame(id, 10800, 80)
+						}
+					}
 					for _, origin := range []uint32{189000, 900009000} {
+						// Two isolated late frames do not establish a clock.
+						c = newTestClient(tc.codec)
+						seq = 99
+						frame(id, origin, 0)
+						seq = 49
+						frame(id, 9000, 0)
+						seq = 99 - stride
+						frame(id, origin-3600, 0)
+						seq = 99 + stride
+						frame(id, origin+3600, 40)
+
 						// Both a reordered burst and a restart can reset sequence
 						// numbers. Keep the original clock across sequence wrap.
 						c = newTestClient(tc.codec)

@@ -105,10 +105,10 @@ func (client *RTSPClient) acceptH264Fragment(ssrc uint32, nal []byte) bool {
 // Track the earlier series separately so either can advance without losing
 // the last timestamp and final packet number of the original series.
 type earlierVideoClock struct {
-	valid bool
-	ts    uint32
-	end   uint16
-	step  int32
+	valid    bool
+	ts       uint32
+	end      uint16
+	advanced bool
 }
 
 // Compare complete payloads, from the previous end to the next start.
@@ -117,6 +117,7 @@ func (client *RTSPClient) videoDuration(ssrc uint64, start uint16) time.Duration
 	ts, end := uint32(client.timestamp), uint16(client.sequenceNumber)
 	delta := int32(ts - uint32(client.PreVideoTS))
 	early := &client.earlierVideo
+	originalGap := int16(start - client.previousVideoSeq)
 	gap := int16(start - early.end)
 	step := int32(ts - early.ts)
 	switch {
@@ -127,24 +128,27 @@ func (client *RTSPClient) videoDuration(ssrc uint64, start uint16) time.Duration
 			delta = 0
 		}
 	case delta < 0:
-		// Even a reset sequence can advance within its own series. Do not
-		// impose a frame rate floor here: a 0.5 fps stream steps by 2 s.
-		if !early.valid || gap <= 0 || step < 0 {
+		if early.valid && end == early.end && ts == early.ts {
+			return 0 // retransmission, including a complete repeated FU
+		}
+		// When sequence numbers also went backwards, only adjacent
+		// payloads establish continuity. Across a hole these could be
+		// unrelated late frames, so start again with zero duration.
+		// A continuing sequence after the original frame permits loss.
+		continuing := int16(early.end-client.previousVideoSeq) > 0 && originalGap > 0
+		if !early.valid || gap <= 0 || step < 0 || (gap != 1 && !continuing) {
 			*early = earlierVideoClock{valid: true, ts: ts, end: end}
 			return 0
 		}
 		early.ts, early.end = ts, end
-		if step > 0 {
-			early.step = step
-		}
+		early.advanced = early.advanced || step > 0
 		return time.Duration(step/TimeBaseFactor) * time.Millisecond
-	case early.step > 0 && gap > 0 && step > 0:
-		// At crossover prefer a confirmed restart if the sequence is
-		// closer to it and the interval fits its cadence (one lost frame
-		// allowed). A tie or a large jump favors the original timeline.
-		// Loss or a rate change exactly here makes this ambiguous.
-		originalGap := int16(start - client.previousVideoSeq)
-		if (originalGap < 0 || gap < originalGap) && int64(step) <= 2*int64(early.step) {
+	case early.advanced && gap > 0 && step > 0:
+		// At crossover use the closest preceding sequence, keeping the
+		// original on ties. A rate change and packet loss can both grow
+		// the interval, so duration alone cannot disprove a restart.
+		// A reordered burst with renumbered packets can look identical.
+		if originalGap < 0 || gap < originalGap {
 			delta = step
 		}
 	}
