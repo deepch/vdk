@@ -50,6 +50,43 @@ func TestVideoDuration(t *testing.T) {
 							send(seq, ts, source, tc.single, ms)
 						}
 					}
+					for _, origin := range []uint32{189000, 900009000} {
+						// Both a reordered burst and a restart can reset sequence
+						// numbers. Keep the original clock across sequence wrap.
+						c = newTestClient(tc.codec)
+						seq = 65533
+						frame(id, origin, 0)
+						seq = 65433
+						frame(id, 9000, 0)
+						frame(id, 12600, 40)
+						frame(id, 16200, 40)
+						seq = 65535
+						frame(id, origin+3600, 40)
+
+						for _, resetSeq := range []bool{false, true} {
+							c = newTestClient(tc.codec)
+							seq = 100
+							frame(id, origin, 0)
+							if resetSeq {
+								seq = 65534 // FU starts at 65535 and ends at 0
+							}
+							frame(id, 0, 0)
+							frame(id, 180000, 2000)
+							frame(id, 360000, 2000)
+							frame(id, 540000, 2000)
+						}
+					}
+
+					c = newTestClient(tc.codec)
+					seq = 100
+					frame(id, 360000, 0)
+					seq = 10
+					frame(id, 0, 0)
+					frame(id, 90000, 1000)
+					seq = 102
+					frame(id, 540000, 2000)
+
+					c = newTestClient(tc.codec)
 					frame(id, 9000, 0)
 					frame(id^7, 900009000, 0)
 					frame(id^7, 900012600, 40)

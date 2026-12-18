@@ -101,39 +101,56 @@ func (client *RTSPClient) acceptH264Fragment(ssrc uint32, nal []byte) bool {
 	return true
 }
 
-// Update the clock once per RTP payload that produced video, including
-// aggregated NALs. A partial FU must not consume the frame interval.
-func (client *RTSPClient) videoDuration(ssrc uint64) time.Duration {
-	// One second at 90 kHz allows ordinary frame gaps down to 1 fps.
-	// This is a heuristic: RTP timestamps alone cannot distinguish a
-	// restart from a burst of delayed frames. Normal forward steps on
-	// the same source are unrestricted within the signed half-range.
-	const window = 1000 * TimeBaseFactor
-	ts := uint32(client.timestamp)
+// A delayed burst and a sender restarting both counters can look identical.
+// Track the earlier series separately so either can advance without losing
+// the last timestamp and final packet number of the original series.
+type earlierVideoClock struct {
+	valid bool
+	ts    uint32
+	end   uint16
+	step  int32
+}
+
+// Compare complete payloads, from the previous end to the next start.
+// Signed differences handle wrap within half the RTP counter range.
+func (client *RTSPClient) videoDuration(ssrc uint64, start uint16) time.Duration {
+	ts, end := uint32(client.timestamp), uint16(client.sequenceNumber)
 	delta := int32(ts - uint32(client.PreVideoTS))
+	early := &client.earlierVideo
+	gap := int16(start - early.end)
+	step := int32(ts - early.ts)
 	switch {
 	case client.previousVideoSSRC != ssrc:
-		// Some senders change SSRC while keeping a continuous clock.
-		// Only carry a nearby forward step across the change.
-		if client.previousVideoSSRC == 0 || delta < 0 || delta > window {
+		// Allow a continuous clock across SSRC changes up to one second
+		// (1 fps). Independent sources otherwise start with zero duration.
+		if client.previousVideoSSRC == 0 || delta < 0 || delta > 1000*TimeBaseFactor {
 			delta = 0
 		}
-	case delta < -window:
-		// Require two advancing timestamps far behind the current clock.
-		// A lone late frame or a repeat cannot move the baseline.
-		step := int32(ts - client.restartVideoTS)
-		if !client.restartPending || step <= 0 || step > window {
-			client.restartVideoTS = ts
-			client.restartPending = true
+	case delta < 0:
+		// Even a reset sequence can advance within its own series. Do not
+		// impose a frame rate floor here: a 0.5 fps stream steps by 2 s.
+		if !early.valid || gap <= 0 || step < 0 {
+			*early = earlierVideoClock{valid: true, ts: ts, end: end}
 			return 0
 		}
-		delta = step
-	case delta < 0:
-		client.restartPending = false
-		return 0
+		early.ts, early.end = ts, end
+		if step > 0 {
+			early.step = step
+		}
+		return time.Duration(step/TimeBaseFactor) * time.Millisecond
+	case early.step > 0 && gap > 0 && step > 0:
+		// At crossover prefer a confirmed restart if the sequence is
+		// closer to it and the interval fits its cadence (one lost frame
+		// allowed). A tie or a large jump favors the original timeline.
+		// Loss or a rate change exactly here makes this ambiguous.
+		originalGap := int16(start - client.previousVideoSeq)
+		if (originalGap < 0 || gap < originalGap) && int64(step) <= 2*int64(early.step) {
+			delta = step
+		}
 	}
-	client.restartPending = false
+	*early = earlierVideoClock{}
 	client.previousVideoSSRC = ssrc
+	client.previousVideoSeq = end
 	client.PreVideoTS = client.timestamp
 	return time.Duration(delta/TimeBaseFactor) * time.Millisecond
 }
@@ -166,7 +183,12 @@ func (client *RTSPClient) handleVideo(content []byte, ssrc uint64) ([]*av.Packet
 		retmap = client.handleH264Payload(content, nal, retmap)
 	}
 	if len(retmap) > 0 {
-		duration := client.videoDuration(ssrc)
+		start := uint16(client.sequenceNumber)
+		if (client.videoCodec == av.H264 && nal[0]&31 == 28) ||
+			(client.videoCodec == av.H265 && (nal[0]>>1)&63 == 49) {
+			start = client.fuStartSeq
+		}
+		duration := client.videoDuration(ssrc, start)
 		for _, packet := range retmap {
 			packet.Duration = duration
 		}
@@ -215,6 +237,7 @@ func (client *RTSPClient) handleH264Payload(content, nal []byte, retmap []*av.Pa
 		isStart := fuHeader&0x80 != 0
 		isEnd := fuHeader&0x40 != 0
 		if isStart {
+			client.fuStartSeq = uint16(client.sequenceNumber)
 			client.fuStarted = true
 			client.BufferRtpPacket.Truncate(0)
 			client.BufferRtpPacket.Reset()
@@ -291,6 +314,7 @@ func (client *RTSPClient) handleH265Payload(nal []byte, retmap []*av.Packet) []*
 		fuType := nal[2] & 0x3f
 		switch se {
 		case 2:
+			client.fuStartSeq = uint16(client.sequenceNumber)
 			client.fuStarted = true
 			client.BufferRtpPacket.Truncate(0)
 			client.BufferRtpPacket.Reset()
