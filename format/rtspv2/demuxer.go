@@ -104,17 +104,35 @@ func (client *RTSPClient) acceptH264Fragment(ssrc uint32, nal []byte) bool {
 // Update the clock once per RTP payload that produced video, including
 // aggregated NALs. A partial FU must not consume the frame interval.
 func (client *RTSPClient) videoDuration(ssrc uint64) time.Duration {
-	// Signed modular subtraction treats steps under half the RTP clock
-	// range as forward, including wrap. Late packets cannot rewind the clock.
-	delta := int32(uint32(client.timestamp) - uint32(client.PreVideoTS))
-	if ssrc == client.previousVideoSSRC && delta < 0 {
+	// One second at 90 kHz allows ordinary frame gaps down to 1 fps.
+	// This is a heuristic: RTP timestamps alone cannot distinguish a
+	// restart from a burst of delayed frames. Normal forward steps on
+	// the same source are unrestricted within the signed half-range.
+	const window = 1000 * TimeBaseFactor
+	ts := uint32(client.timestamp)
+	delta := int32(ts - uint32(client.PreVideoTS))
+	switch {
+	case client.previousVideoSSRC != ssrc:
+		// Some senders change SSRC while keeping a continuous clock.
+		// Only carry a nearby forward step across the change.
+		if client.previousVideoSSRC == 0 || delta < 0 || delta > window {
+			delta = 0
+		}
+	case delta < -window:
+		// Require two advancing timestamps far behind the current clock.
+		// A lone late frame or a repeat cannot move the baseline.
+		step := int32(ts - client.restartVideoTS)
+		if !client.restartPending || step <= 0 || step > window {
+			client.restartVideoTS = ts
+			client.restartPending = true
+			return 0
+		}
+		delta = step
+	case delta < 0:
+		client.restartPending = false
 		return 0
 	}
-	// Preserve forward continuity across SSRC changes, but a new source
-	// with an earlier origin starts a new timeline.
-	if client.previousVideoSSRC == 0 || delta < 0 || client.timestamp < client.PreVideoTS && ssrc != client.previousVideoSSRC {
-		delta = 0
-	}
+	client.restartPending = false
 	client.previousVideoSSRC = ssrc
 	client.PreVideoTS = client.timestamp
 	return time.Duration(delta/TimeBaseFactor) * time.Millisecond

@@ -123,6 +123,8 @@ type RTSPClient struct {
 	PreAudioTS          int64
 	PreVideoTS          int64
 	previousVideoSSRC   uint64 // tagged SSRC of the last video timestamp, zero until first output
+	restartVideoTS      uint32
+	restartPending      bool
 	PreSequenceNumber   int
 	FPS                 int
 	WaitCodec           bool

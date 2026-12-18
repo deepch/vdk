@@ -35,6 +35,53 @@ func TestVideoDuration(t *testing.T) {
 					t.Fatalf("seq=%d ts=%d want %d ms, got %+v", seq, ts, ms, p)
 				}
 			}
+			for _, id := range []uint32{0, 7} {
+				for _, fragmented := range []bool{false, true} {
+					c = newTestClient(tc.codec)
+					var seq uint16
+					frame := func(source, ts uint32, ms int) {
+						t.Helper()
+						seq++
+						if fragmented {
+							send(seq, ts, source, tc.start, -1)
+							seq++
+							send(seq, ts, source, tc.end, ms)
+						} else {
+							send(seq, ts, source, tc.single, ms)
+						}
+					}
+					frame(id, 9000, 0)
+					frame(id^7, 900009000, 0)
+					frame(id^7, 900012600, 40)
+					frame(id, 9000, 0)
+					frame(id, 12600, 40)
+
+					c = newTestClient(tc.codec)
+					frame(id, 900009000, 0)
+					frame(id, 9000, 0) // isolated late frame
+					frame(id, 900012600, 40)
+					frame(id, 12600, 0) // previous candidate was cleared
+					frame(id, 12600, 0)
+					frame(id, 16200, 40)
+					frame(id, 19800, 40)
+
+					c = newTestClient(tc.codec)
+					frame(id, 900009000, 0)
+					frame(id, 9000, 0)
+					frame(id, 12600, 40)
+					c = newTestClient(tc.codec)
+					frame(id, 900009000, 0)
+					frame(id, 0, 0)
+					frame(id, 3600, 40)
+
+					c = newTestClient(tc.codec)
+					frame(id, 0xfffff8f8, 0)
+					frame(id, 1800, 40)
+					frame(id, 0xfffff8f8, 0)
+					frame(id, 5400, 40)
+				}
+			}
+			c = newTestClient(tc.codec)
 			send(1, 0xfffff8f8, 0, tc.single, 0)
 			send(2, 1800, 0, tc.start, -1)
 			c.audioCodec, c.audioIDX, c.AudioTimeScale = av.PCM_ALAW, 1, 8000
