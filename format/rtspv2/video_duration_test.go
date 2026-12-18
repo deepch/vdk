@@ -35,6 +35,26 @@ func TestVideoDuration(t *testing.T) {
 					t.Fatalf("seq=%d ts=%d want %d ms, got %+v", seq, ts, ms, p)
 				}
 			}
+			t.Run("repeated original FU", func(t *testing.T) {
+				middle := bytes.Clone(tc.start)
+				middle[len(middle)-2] &^= 0x80
+				fu := func(first uint16, ts uint32, ms int) {
+					t.Helper()
+					send(first, ts, 0, tc.start, -1)
+					send(first+1, ts, 0, middle, -1)
+					send(first+2, ts, 0, tc.end, ms)
+				}
+				for _, origin := range []uint32{189000, 900009000} {
+					c = newTestClient(tc.codec)
+					fu(65534, origin, 0) // ends at sequence zero
+					fu(65434, 9000, 0)
+					fu(65437, 12600, 40)
+					fu(65534, origin, 0)
+					fu(65440, 16200, 40) // earlier clock survived
+					fu(65534, origin, 0)
+					fu(1, origin+3600, 40)
+				}
+			})
 			for _, id := range []uint32{0, 7} {
 				for _, fragmented := range []bool{false, true} {
 					c = newTestClient(tc.codec)
@@ -73,6 +93,16 @@ func TestVideoDuration(t *testing.T) {
 						}
 					}
 					for _, origin := range []uint32{189000, 900009000} {
+						c = newTestClient(tc.codec)
+						seq = 99
+						frame(id, origin, 0)
+						seq = 99 - 50*stride
+						frame(id, 9000, 0)
+						frame(id, 12600, 40)
+						seq = 99
+						frame(id, origin, 0)
+						frame(id, origin+3600, 40)
+
 						// Two isolated late frames do not establish a clock.
 						c = newTestClient(tc.codec)
 						seq = 99

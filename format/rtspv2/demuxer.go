@@ -127,10 +127,12 @@ func (client *RTSPClient) videoDuration(ssrc uint64, start uint16) time.Duration
 		if client.previousVideoSSRC == 0 || delta < 0 || delta > 1000*TimeBaseFactor {
 			delta = 0
 		}
+	case delta == 0 && end == client.previousVideoSeq,
+		early.valid && ts == early.ts && end == early.end:
+		// Match a retransmission by its final packet before comparing
+		// FU starts. Neither clock should advance or be discarded.
+		return 0
 	case delta < 0:
-		if early.valid && end == early.end && ts == early.ts {
-			return 0 // retransmission, including a complete repeated FU
-		}
 		// When sequence numbers also went backwards, only adjacent
 		// payloads establish continuity. Across a hole these could be
 		// unrelated late frames, so start again with zero duration.
