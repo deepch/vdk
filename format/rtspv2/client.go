@@ -122,6 +122,7 @@ type RTSPClient struct {
 	videoCodec          av.CodecType
 	PreAudioTS          int64
 	PreVideoTS          int64
+	previousVideoSSRC   uint64 // tagged SSRC of the last video timestamp, zero until first output
 	PreSequenceNumber   int
 	FPS                 int
 	WaitCodec           bool

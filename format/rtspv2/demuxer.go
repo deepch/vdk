@@ -6,7 +6,6 @@ import (
 	"github.com/deepch/vdk/codec/aacparser"
 	"github.com/deepch/vdk/codec/h264parser"
 	"github.com/deepch/vdk/codec/h265parser"
-	"math"
 	"time"
 )
 
@@ -66,7 +65,7 @@ func (client *RTSPClient) RTPDemuxer(payloadRAW *[]byte) ([]*av.Packet, bool) {
 			return nil, false
 		}
 		client.videoSSRC.Store(ssrc)
-		return client.handleVideo(content)
+		return client.handleVideo(content, ssrc)
 	case client.audioID:
 		client.audioSSRC.Store(ssrc)
 		return client.handleAudio(content)
@@ -102,17 +101,29 @@ func (client *RTSPClient) acceptH264Fragment(ssrc uint32, nal []byte) bool {
 	return true
 }
 
-func (client *RTSPClient) handleVideo(content []byte) ([]*av.Packet, bool) {
-	if client.PreVideoTS == 0 {
-		client.PreVideoTS = client.timestamp
+// Update the clock once per RTP payload that produced video, including
+// aggregated NALs. A partial FU must not consume the frame interval.
+func (client *RTSPClient) videoDuration(ssrc uint64) time.Duration {
+	// Signed modular subtraction treats steps under half the RTP clock
+	// range as forward, including wrap. Late packets cannot rewind the clock.
+	delta := int32(uint32(client.timestamp) - uint32(client.PreVideoTS))
+	if ssrc == client.previousVideoSSRC && delta < 0 {
+		return 0
 	}
-	if client.timestamp-client.PreVideoTS < 0 {
-		if math.MaxUint32-client.PreVideoTS < 90*100 { //100 ms
-			client.PreVideoTS = 0
-			client.PreVideoTS -= (math.MaxUint32 - client.PreVideoTS)
-		} else {
-			client.PreVideoTS = 0
-		}
+	// Preserve forward continuity across SSRC changes, but a new source
+	// with an earlier origin starts a new timeline.
+	if client.previousVideoSSRC == 0 || delta < 0 || client.timestamp < client.PreVideoTS && ssrc != client.previousVideoSSRC {
+		delta = 0
+	}
+	client.previousVideoSSRC = ssrc
+	client.PreVideoTS = client.timestamp
+	return time.Duration(delta/TimeBaseFactor) * time.Millisecond
+}
+
+func (client *RTSPClient) handleVideo(content []byte, ssrc uint64) ([]*av.Packet, bool) {
+	// Keep the initial RTP timestamp visible even before the first FU completes.
+	if client.previousVideoSSRC == 0 {
+		client.PreVideoTS = client.timestamp
 	}
 	if client.PreSequenceNumber != 0 && client.sequenceNumber-client.PreSequenceNumber != 1 {
 		client.Println("drop packet", client.sequenceNumber-1)
@@ -137,7 +148,10 @@ func (client *RTSPClient) handleVideo(content []byte) ([]*av.Packet, bool) {
 		retmap = client.handleH264Payload(content, nal, retmap)
 	}
 	if len(retmap) > 0 {
-		client.PreVideoTS = client.timestamp
+		duration := client.videoDuration(ssrc)
+		for _, packet := range retmap {
+			packet.Duration = duration
+		}
 		return retmap, true
 	}
 
@@ -351,7 +365,6 @@ func (client *RTSPClient) appendVideoPacket(retmap []*av.Packet, nal []byte, isK
 		CompositionTime: time.Duration(TimeDelay) * time.Millisecond,
 		Idx:             client.videoIDX,
 		IsKeyFrame:      isKeyFrame,
-		Duration:        time.Duration(float32(client.timestamp-client.PreVideoTS)/TimeBaseFactor) * time.Millisecond,
 		Time:            time.Duration(client.timestamp/TimeBaseFactor) * time.Millisecond,
 	})
 }
