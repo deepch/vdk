@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/textproto"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -112,28 +113,32 @@ type RTSPClient struct {
 	fuNextSeq           uint16
 	options             RTSPClientOptions
 	BufferRtpPacket     *bytes.Buffer
+	codecMu             sync.RWMutex
 	vps                 []byte
 	sps                 []byte
 	pps                 []byte
-	CodecData           []av.CodecData
-	AudioTimeLine       time.Duration
-	AudioTimeScale      int64
-	audioCodec          av.CodecType
-	videoCodec          av.CodecType
-	PreAudioTS          int64
-	PreVideoTS          int64
-	previousVideoSSRC   uint64 // tagged SSRC of the last video timestamp, zero until first output
-	previousVideoSeq    uint16
-	fuStartSeq          uint16
-	earlierVideo        earlierVideoClock
-	PreSequenceNumber   int
-	FPS                 int
-	WaitCodec           bool
-	chTMP               int
-	timestamp           int64
-	sequenceNumber      int
-	end                 int
-	offset              int
+	// CodecData is updated in place for compatibility. Direct reads are
+	// unsafe while updates are possible, even after SignalCodecUpdate.
+	// Use CodecDataSnapshot on a running client. Do not mutate codec data.
+	CodecData         []av.CodecData
+	AudioTimeLine     time.Duration
+	AudioTimeScale    int64
+	audioCodec        av.CodecType
+	videoCodec        av.CodecType
+	PreAudioTS        int64
+	PreVideoTS        int64
+	previousVideoSSRC uint64 // tagged SSRC of the last video timestamp, zero until first output
+	previousVideoSeq  uint16
+	fuStartSeq        uint16
+	earlierVideo      earlierVideoClock
+	PreSequenceNumber int
+	FPS               int
+	WaitCodec         bool
+	chTMP             int
+	timestamp         int64
+	sequenceNumber    int
+	end               int
+	offset            int
 
 	// channels are the interleaved RTP channels of the SETUP answers;
 	// RTCP is on channel+1.
@@ -905,114 +910,78 @@ func stringInBetween(str string, start string, end string) (result string) {
 	return str
 }
 
+// CodecDataSnapshot returns the latest published codecs in stream order.
+// It is safe during updates and after Close. The slice belongs to the caller.
+// Codec values and nested data (including SPS/PPS/VPS bytes) are shared
+// and must be treated as read-only. SignalCodecUpdate is a notification:
+// the snapshot may include newer updates by the time the signal is read.
+func (client *RTSPClient) CodecDataSnapshot() []av.CodecData {
+	client.codecMu.RLock()
+	defer client.codecMu.RUnlock()
+	return slices.Clone(client.CodecData)
+}
+
 func (client *RTSPClient) CodecUpdateSPS(val []byte) {
-	if client.videoCodec != av.H264 && client.videoCodec != av.H265 {
-		return
-	}
-	if bytes.Compare(val, client.sps) == 0 {
-		return
-	}
-	client.sps = val
-	if (client.videoCodec == av.H264 && len(client.pps) == 0) || (client.videoCodec == av.H265 && (len(client.vps) == 0 || len(client.pps) == 0)) {
-		return
-	}
-	var codecData av.VideoCodecData
-	var err error
-	switch client.videoCodec {
-	case av.H264:
-		client.Println("Codec Update SPS", val)
-		codecData, err = h264parser.NewCodecDataFromSPSAndPPS(val, client.pps)
-		if err != nil {
-			client.Println("Parse Codec Data Error", err)
-			return
-		}
-	case av.H265:
-		codecData, err = h265parser.NewCodecDataFromVPSAndSPSAndPPS(client.vps, val, client.pps)
-		if err != nil {
-			client.Println("Parse Codec Data Error", err)
-			return
-		}
-	}
-	if len(client.CodecData) > 0 {
-		for i, i2 := range client.CodecData {
-			if i2.Type().IsVideo() {
-				client.CodecData[i] = codecData
-			}
-		}
-	} else {
-		client.CodecData = append(client.CodecData, codecData)
-	}
-	client.signal(SignalCodecUpdate)
+	client.updateParameterSet(&client.sps, val)
 }
 
 func (client *RTSPClient) CodecUpdatePPS(val []byte) {
-	if client.videoCodec != av.H264 && client.videoCodec != av.H265 {
-		return
+	client.updateParameterSet(&client.pps, val)
+}
+
+func (client *RTSPClient) CodecUpdateVPS(val []byte) {
+	if client.videoCodec == av.H265 {
+		client.updateParameterSet(&client.vps, val)
 	}
-	if bytes.Compare(val, client.pps) == 0 {
-		return
+}
+
+func (client *RTSPClient) updateParameterSet(dst *[]byte, val []byte) {
+	client.codecMu.Lock()
+	changed := client.updateCodecLocked(dst, val)
+	client.codecMu.Unlock()
+	// A full Signals channel must not block snapshot readers.
+	if changed {
+		client.signal(SignalCodecUpdate)
 	}
-	client.pps = val
-	if (client.videoCodec == av.H264 && len(client.sps) == 0) || (client.videoCodec == av.H265 && (len(client.vps) == 0 || len(client.sps) == 0)) {
-		return
+}
+
+func (client *RTSPClient) updateCodecLocked(dst *[]byte, val []byte) bool {
+	if (client.videoCodec != av.H264 && client.videoCodec != av.H265) || bytes.Equal(*dst, val) {
+		return false
+	}
+	// The parsers retain slices, but RTP and FU buffers can be reused.
+	*dst = bytes.Clone(val)
+	if len(client.pps) == 0 || len(client.sps) == 0 {
+		return false
 	}
 	var codecData av.VideoCodecData
 	var err error
 	switch client.videoCodec {
 	case av.H264:
-		client.Println("Codec Update PPS", val)
-		codecData, err = h264parser.NewCodecDataFromSPSAndPPS(client.sps, val)
-		if err != nil {
-			client.Println("Parse Codec Data Error", err)
-			return
+		if len(client.sps) < 4 {
+			return false
 		}
+		codecData, err = h264parser.NewCodecDataFromSPSAndPPS(client.sps, client.pps)
 	case av.H265:
-		codecData, err = h265parser.NewCodecDataFromVPSAndSPSAndPPS(client.vps, client.sps, val)
-		if err != nil {
-			client.Println("Parse Codec Data Error", err)
-			return
+		if len(client.vps) == 0 || len(client.sps) < 6 {
+			return false
 		}
+		codecData, err = h265parser.NewCodecDataFromVPSAndSPSAndPPS(client.vps, client.sps, client.pps)
 	}
-	if len(client.CodecData) > 0 {
-		for i, i2 := range client.CodecData {
-			if i2.Type().IsVideo() {
-				client.CodecData[i] = codecData
-			}
-		}
-	} else {
-		client.CodecData = append(client.CodecData, codecData)
-	}
-	client.signal(SignalCodecUpdate)
-}
-
-func (client *RTSPClient) CodecUpdateVPS(val []byte) {
-	if client.videoCodec != av.H265 {
-		return
-	}
-	if bytes.Compare(val, client.vps) == 0 {
-		return
-	}
-	client.vps = val
-	if len(client.sps) == 0 || len(client.pps) == 0 {
-		return
-	}
-	codecData, err := h265parser.NewCodecDataFromVPSAndSPSAndPPS(val, client.sps, client.pps)
 	if err != nil {
 		client.Println("Parse Codec Data Error", err)
-		return
+		return false
 	}
-	if len(client.CodecData) > 0 {
-		for i, i2 := range client.CodecData {
-			if i2.Type().IsVideo() {
+	if len(client.CodecData) == 0 {
+		client.CodecData = append(client.CodecData, codecData)
+	} else {
+		for i, current := range client.CodecData {
+			if current.Type().IsVideo() {
 				client.CodecData[i] = codecData
 			}
 		}
-	} else {
-		client.CodecData = append(client.CodecData, codecData)
 	}
-
-	client.signal(SignalCodecUpdate)
-
+	return true
 }
 
 // Println mini logging functions
