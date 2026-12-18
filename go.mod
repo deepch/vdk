@@ -7,10 +7,11 @@ require (
 	github.com/gobwas/ws v1.5.0
 	github.com/google/uuid v1.6.0
 	github.com/pion/interceptor v0.1.53
-	github.com/pion/rtcp v1.2.20
+	github.com/pion/rtcp v1.2.21
 	github.com/pion/rtp v1.10.6
 	github.com/pion/rtp/v2 v2.0.0
 	github.com/pion/sdp/v3 v3.0.20
+	github.com/pion/webrtc/v2 v2.2.26
 	github.com/pion/webrtc/v3 v3.3.6
 	github.com/pion/webrtc/v4 v4.2.29
 	github.com/shirou/gopsutil/v3 v3.24.5
