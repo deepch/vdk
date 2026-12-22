@@ -62,6 +62,12 @@ type Client struct {
 	RtpTimeout          time.Duration
 	RtpKeepAliveTimeout time.Duration // Positive values override the server Session timeout.
 
+	// UseDescribeForWildcard keeps the final DESCRIBE URL for aggregate
+	// commands when SDP specifies session-level control:*. Some DVRs omit
+	// required channel selectors from Content-Base. Set before DESCRIBE.
+	// Media controls and explicit aggregate URLs still resolve normally.
+	UseDescribeForWildcard bool
+
 	// TransportUDP asks for RTP over UDP from the start. Without it the
 	// client asks for RTP over the RTSP connection and switches to UDP
 	// when the server answers 461 Unsupported Transport.
@@ -1006,7 +1012,7 @@ func (self *Client) Describe() (streams []sdp.Media, err error) {
 
 	_, medias, control, ticks := sdp.ParseWithDurations(body)
 	aggregate := self.requestUri
-	if control != "" {
+	if control != "" && !(control == "*" && self.UseDescribeForWildcard) {
 		// Only media controls use the legacy directory fallback.
 		aggregate, err = (controlBase{uri: base.uri}).resolve(control)
 		if err != nil {
