@@ -228,3 +228,39 @@ func TestAggregateForeignChallenge(t *testing.T) {
 		t.Fatalf("foreign challenge changed authentication or triggered retry: %s", req.line)
 	}
 }
+
+func TestDVRWildcardControl(t *testing.T) {
+	for _, tc := range []struct {
+		name, session, expected string
+		override                bool
+	}{
+		{"default", "*", "/tracks/", false},
+		{"DVR", "*", "/live?channel=7&subtype=0", true},
+		{"explicit", "presentation", "/tracks/presentation", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base, requests := redirectServer(t, []string{controlDescription("Content-Location: /tracks/\r\n", tc.session, "a"), controlOK, controlOK, controlOK})
+			source := base + "/live?channel=7&subtype=0"
+			c, err := DialTimeout(source, 2*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			c.UseDescribeForWildcard = tc.override
+			c.RtspTimeout = 2 * time.Second
+			if _, err = c.Describe(); err != nil {
+				t.Fatal(err)
+			}
+			if err = c.SetupAll(); err != nil {
+				t.Fatal(err)
+			}
+			if err = c.Play(); err != nil {
+				t.Fatal(err)
+			}
+			if err = c.Close(); err != nil {
+				t.Fatal(err)
+			}
+			checkControlRequests(t, requests, "DESCRIBE "+source, "SETUP "+base+"/tracks/a", "PLAY "+base+tc.expected, "TEARDOWN "+base+tc.expected)
+		})
+	}
+}
