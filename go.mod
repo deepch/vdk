@@ -3,7 +3,7 @@ module github.com/deepch/vdk
 go 1.26.0
 
 require (
-	github.com/datarhei/gosrt v0.14.0
+	github.com/datarhei/gosrt v0.15.0
 	github.com/gobwas/ws v1.6.1
 	github.com/google/uuid v1.6.0
 	github.com/pion/interceptor v0.1.53
