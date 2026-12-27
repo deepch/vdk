@@ -53,6 +53,27 @@ func NewMovie(streams []av.CodecData) (*MovieFragmenter, error) {
 	return f, err
 }
 
+// SetCodecData replaces the codec data stored by NewMovie and rebuilds the init segment.
+// MovieHeader returns that new init. A slice previously returned by MovieHeader is not modified.
+func (f *MovieFragmenter) SetCodecData(streams []av.CodecData) error {
+	if len(streams) != len(f.tracks) {
+		return fmt.Errorf("fmp4: %d codec data for %d tracks", len(streams), len(f.tracks))
+	}
+	// A new init must never describe samples buffered under the old codec.
+	for i, cd := range streams {
+		if cd == nil {
+			return fmt.Errorf("track %d: missing codec data", i)
+		}
+	}
+	next, err := NewMovie(streams)
+	if err != nil {
+		return err
+	}
+	next.seqNum = f.seqNum
+	*f = *next
+	return nil
+}
+
 // Fragment produces a fragment out of the currently-queued packets.
 func (f *MovieFragmenter) Fragment() (fragment.Fragment, error) {
 	dur := f.tracks[f.vidx].Duration()
