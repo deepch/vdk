@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"io"
 	"net"
 	"strings"
 	"testing"
@@ -24,14 +25,23 @@ func TestRun(t *testing.T) {
 		done <- run(ctx, testmedia.RTSPServer(t, testmedia.RTSPOptions{Realtime: true, Loop: true}), ln)
 	}()
 
-	conn, _, _, err := ws.Dial(context.Background(), "ws://"+ln.Addr().String()+"/ws")
+	conn, br, _, err := ws.Dial(context.Background(), "ws://"+ln.Addr().String()+"/ws")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
 	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	// Frames the server sent right after the handshake (the codecs and the
+	// init segment) can already be in br; read them from there first.
+	var rw io.ReadWriter = conn
+	if br != nil {
+		rw = struct {
+			io.Reader
+			io.Writer
+		}{io.MultiReader(br, conn), conn}
+	}
 	read := func() ([]byte, ws.OpCode) {
-		b, op, err := wsutil.ReadServerData(conn)
+		b, op, err := wsutil.ReadServerData(rw)
 		if err != nil {
 			t.Fatal(err)
 		}
