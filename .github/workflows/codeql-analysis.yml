@@ -26,5 +26,5 @@ jobs:
           build-mode: manual
       # cgo/ffmpeg needs the FFmpeg headers; analyze the pure Go packages.
       - name: Build
-        run: CGO_ENABLED=0 go build $(go list ./... | grep -v -e /cgo/ -e /format/webrtc$)
+        run: CGO_ENABLED=0 go build $(go list ./... | grep -v -e /cgo/)
       - uses: github/codeql-action/analyze@v4

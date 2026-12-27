@@ -18,11 +18,11 @@ jobs:
           go-version-file: go.mod
       - name: ffmpeg for the decode checks
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
-      # cgo/ffmpeg needs cgo and the FFmpeg headers (job ffmpeg below);
-      # format/webrtc (pion v2) is legacy and no longer builds with the
-      # current pion modules.
+      # cgo/ffmpeg needs cgo and the FFmpeg headers (job ffmpeg below).
+      - name: Legacy WebRTC compatibility
+        run: go test -race ./format/webrtc
       - name: Build (without cgo)
-        run: CGO_ENABLED=0 go build $(go list ./... | grep -v -e /cgo/ -e /format/webrtc$)
+        run: CGO_ENABLED=0 go build $(go list ./... | grep -v -e /cgo/)
       - name: Tests of the maintained packages
         run: go test -race ./av/relay/... ./av/pubsub/... ./codec/... ./format/rtsp/... ./format/rtspv2/... ./format/fmp4/... ./format/hls/... ./format/ts/... ./format/flv/... ./format/rtmp/... ./format/mp4/... ./format/mp4f/... ./format/mkv/... ./format/dvrip/... ./format/webrtcv4/... ./format/whip/... ./format/whep/... ./format/srt/...
       # The examples run for real against local media and fake cameras
