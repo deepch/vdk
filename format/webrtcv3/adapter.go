@@ -186,7 +186,7 @@ func (element *Muxer) WriteHeader(streams []av.CodecData, sdp64 string) (string,
 		element.mu.Lock()
 		element.status = connectionState
 		element.mu.Unlock()
-		if connectionState == webrtc.ICEConnectionStateDisconnected {
+		if connectionState == webrtc.ICEConnectionStateDisconnected || connectionState == webrtc.ICEConnectionStateFailed {
 			element.Close()
 		}
 	})
@@ -222,10 +222,10 @@ func (element *Muxer) WriteHeader(streams []av.CodecData, sdp64 string) (string,
 }
 
 func (element *Muxer) WritePacket(pkt av.Packet) (err error) {
-	//log.Println("WritePacket", pkt.Time, element.stop, webrtc.ICEConnectionStateConnected, pkt.Idx, element.streams[pkt.Idx])
-	var WritePacketSuccess bool
+	// Dropping a packet while ICE connects or on a malformed frame
+	// must not tear down the peer.
 	defer func() {
-		if !WritePacketSuccess {
+		if err != nil {
 			element.Close()
 		}
 	}()
@@ -235,16 +235,12 @@ func (element *Muxer) WritePacket(pkt av.Packet) (err error) {
 	if stop {
 		return ErrorClientOffline
 	}
-	if status == webrtc.ICEConnectionStateChecking {
-		WritePacketSuccess = true
-		return nil
-	}
-	if status != webrtc.ICEConnectionStateConnected {
+	if status != webrtc.ICEConnectionStateConnected && status != webrtc.ICEConnectionStateCompleted {
 		return nil
 	}
 	if tmp, ok := element.streams[pkt.Idx]; ok {
 		element.StreamACK.Reset(10 * time.Second)
-		if len(pkt.Data) < 5 {
+		if len(pkt.Data) == 0 || (tmp.codec.Type() == av.H264 && len(pkt.Data) < 5) {
 			return nil
 		}
 		switch tmp.codec.Type() {
@@ -254,7 +250,7 @@ func (element *Muxer) WritePacket(pkt av.Packet) (err error) {
 					return err
 				}
 			}
-			WritePacketSuccess = true
+
 			return
 		case av.PCM_ALAW:
 		case av.OPUS:
@@ -269,12 +265,10 @@ func (element *Muxer) WritePacket(pkt av.Packet) (err error) {
 			return ErrorCodecNotSupported
 		}
 		err = tmp.track.WriteSample(media.Sample{Data: pkt.Data, Duration: pkt.Duration})
-		if err == nil {
-			WritePacketSuccess = true
-		}
+
 		return err
 	} else {
-		WritePacketSuccess = true
+
 		return nil
 	}
 }

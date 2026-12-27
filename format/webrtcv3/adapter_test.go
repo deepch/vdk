@@ -152,3 +152,19 @@ func TestSafariOffer(t *testing.T) {
 		t.Fatalf("P frame packets: %v / %v", pkts[2], pkts[3])
 	}
 }
+
+func TestDroppedPacketsKeepPeerOpen(t *testing.T) {
+	for _, state := range []webrtc.ICEConnectionState{webrtc.ICEConnectionStateNew, webrtc.ICEConnectionStateChecking, webrtc.ICEConnectionStateConnected, webrtc.ICEConnectionStateCompleted} {
+		t.Run(state.String(), func(t *testing.T) {
+			m := NewMuxer(Options{})
+			defer m.Close()
+			m.status = state
+			m.streams[0] = &Stream{codec: h264parser.CodecData{}}
+			for range 2 {
+				if err := m.WritePacket(av.Packet{Data: []byte{0, 0}}); err != nil {
+					t.Fatalf("dropped packet closed peer: %v", err)
+				}
+			}
+		})
+	}
+}
