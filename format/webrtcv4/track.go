@@ -62,7 +62,9 @@ type track struct {
 	spurt    bool // next audio packet starts a talkspurt (RTP marker)
 }
 
-func newTrack(c av.CodecData) (*track, error) {
+func newTrack(c av.CodecData) (*track, error) { return newTrackWithID(c, "vdk") }
+
+func newTrackWithID(c av.CodecData, id string) (*track, error) {
 	t := &track{codec: c, seq: uint16(rand.Uint32())}
 	var capability webrtc.RTPCodecCapability
 	switch c.Type() {
@@ -107,7 +109,7 @@ func newTrack(c av.CodecData) (*track, error) {
 	if t.video {
 		kind = "video"
 	}
-	local, err := webrtc.NewTrackLocalStaticRTP(capability, kind, "vdk")
+	local, err := webrtc.NewTrackLocalStaticRTP(capability, kind, id)
 	if err != nil {
 		return nil, err
 	}

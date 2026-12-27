@@ -108,7 +108,9 @@ type Options struct {
 // Muxer is one WebRTC peer. Call Answer (or WriteHeader) once, then
 // WritePacket from one goroutine until it returns an error or Done fires.
 type Muxer struct {
-	opts Options
+	opts          Options
+	streamID      string
+	configurePeer func(*webrtc.PeerConnection)
 
 	headerOnce atomic.Bool
 	mu         sync.Mutex
@@ -131,7 +133,14 @@ type Muxer struct {
 
 // NewMuxer creates a muxer. No network resources are used until Answer.
 func NewMuxer(opts Options) *Muxer {
-	return &Muxer{
+	return NewMuxerWithStream(opts, "vdk", nil)
+}
+
+// NewMuxerWithStream sets the SDP stream ID and optionally installs peer
+// handlers before the remote offer is applied. The muxer owns the peer and
+// its connection state and ICE candidate handlers.
+func NewMuxerWithStream(opts Options, id string, configure func(*webrtc.PeerConnection)) *Muxer {
+	return &Muxer{streamID: id, configurePeer: configure,
 		opts:      opts,
 		tracks:    map[int8]*track{},
 		connected: make(chan struct{}),
@@ -202,6 +211,9 @@ func (m *Muxer) Answer(ctx context.Context, codecs []av.CodecData, offer string)
 		return "", m.Err()
 	}
 
+	if m.configurePeer != nil {
+		m.configurePeer(pc)
+	}
 	pc.OnConnectionStateChange(func(webrtc.PeerConnectionState) {
 		// Handlers run in their own goroutines and may arrive out of
 		// order, so look at the current state, not the argument.
@@ -231,7 +243,7 @@ func (m *Muxer) Answer(ctx context.Context, codecs []av.CodecData, offer string)
 		if c.Type() == av.H265 && !offers(offer, "H265") {
 			continue
 		}
-		t, err := newTrack(c)
+		t, err := newTrackWithID(c, m.streamID)
 		if err != nil {
 			return "", err
 		}
