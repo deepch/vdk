@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,7 +18,10 @@ import (
 // errTransportUnsupported is the server's 461 answer to a SETUP.
 var errTransportUnsupported = errors.New("rtsp: 461 Unsupported Transport")
 
-// udpPacket is one RTP datagram of a stream.
+// A separate 2 MiB maximum prevents control traffic from displacing RTP.
+const maxUDPReports = 32
+
+// udpPacket is one RTP or RTCP datagram of a stream.
 type udpPacket struct {
 	stream int
 	data   []byte
@@ -26,13 +30,25 @@ type udpPacket struct {
 // udpTransport owns the RTP/RTCP sockets of every stream. It is shared by
 // the copies HandleCodecDataChange makes of a Client.
 type udpTransport struct {
-	server  net.IP // packets from other hosts are dropped
-	packets chan udpPacket
-	errc    chan error // the RTSP connection failed
-	done    chan struct{}
-	once    sync.Once
-	wg      sync.WaitGroup
-	conns   []*net.UDPConn
+	server     net.IP // packets from other hosts are dropped
+	packets    chan udpPacket
+	reports    chan udpPacket // optional, bounded independently of media
+	errc       chan error     // control or RTP reader failed
+	done       chan struct{}
+	once       sync.Once
+	wg         sync.WaitGroup
+	conns      []*net.UDPConn
+	rtpReaders []*net.UDPConn // also RTCP readers when reports are enabled
+	retryPlay  bool
+
+	mu   sync.Mutex
+	rtcp map[int]rtcpPeer // stream index → where its RTCP goes
+}
+
+// rtcpPeer is the RTCP socket of a stream and the server's RTCP port.
+type rtcpPeer struct {
+	conn *net.UDPConn
+	addr *net.UDPAddr
 }
 
 func newUDPTransport(server net.IP) *udpTransport {
@@ -62,7 +78,7 @@ func (t *udpTransport) listenPair() (rtp, rtcp *net.UDPConn, err error) {
 	return nil, nil, fmt.Errorf("rtsp: no free UDP port pair: %w", err)
 }
 
-// start reads RTP of stream i from rtp and drops RTCP. serverRTP and
+// start reads RTP of stream i from rtp and optionally queues RTCP. serverRTP and
 // serverRTCP, when known, get one packet each so that a NAT in front of
 // the client opens (as ffmpeg does).
 func (t *udpTransport) start(i int, rtp, rtcp *net.UDPConn, serverRTP, serverRTCP int) {
@@ -76,6 +92,18 @@ func (t *udpTransport) start(i int, rtp, rtcp *net.UDPConn, serverRTP, serverRTC
 		rr := []byte{0x80, 201, 0, 1, 0, 0, 0, 0} // empty receiver report
 		rtcp.WriteToUDP(rr, &net.UDPAddr{IP: t.server, Port: serverRTCP})
 	}
+	if serverRTCP > 0 {
+		t.mu.Lock()
+		if t.rtcp == nil {
+			t.rtcp = map[int]rtcpPeer{}
+		}
+		t.rtcp[i] = rtcpPeer{conn: rtcp, addr: &net.UDPAddr{IP: t.server, Port: serverRTCP}}
+		t.mu.Unlock()
+	}
+	t.rtpReaders = append(t.rtpReaders, rtp)
+	if t.reports != nil {
+		t.rtpReaders = append(t.rtpReaders, rtcp)
+	}
 	t.wg.Add(2)
 	go t.read(i, rtp, true)
 	go t.read(i, rtcp, false)
@@ -86,10 +114,39 @@ func (t *udpTransport) read(i int, c *net.UDPConn, isRTP bool) {
 	buf := make([]byte, 65536)
 	for {
 		n, from, err := c.ReadFromUDP(buf)
+		if ne, ok := err.(net.Error); (isRTP || t.reports != nil) && ok && ne.Timeout() {
+			// The retry interrupted this reader. Drain the socket before
+			// placing a boundary in the same FIFO as the previous media.
+			if err := discardRTP(c, buf); err != nil {
+				t.fail(err)
+				c.Close()
+				return
+			}
+			select {
+			case t.packets <- udpPacket{stream: -1}:
+			case <-t.done:
+				return
+			}
+			continue
+		}
 		if err != nil {
+			if isRTP {
+				t.fail(err)
+				c.Close()
+			}
 			return // closed
 		}
-		if !isRTP || !from.IP.Equal(t.server) {
+		if !from.IP.Equal(t.server) {
+			continue
+		}
+		if !isRTP {
+			// A full control queue must never stall media or renew an RTP timeout.
+			if len(t.reports) < cap(t.reports) {
+				select {
+				case t.reports <- udpPacket{stream: i, data: append([]byte(nil), buf[:n]...)}:
+				default:
+				}
+			}
 			continue
 		}
 		select {
@@ -98,6 +155,75 @@ func (t *udpTransport) read(i int, c *net.UDPConn, isRTP bool) {
 			return
 		}
 	}
+}
+
+// A short idle read marks an empty socket. Fail a retry if the rejected
+// stream keeps sending, rather than forwarding stale media or waiting forever.
+func discardRTP(c *net.UDPConn, buf []byte) error {
+	defer c.SetReadDeadline(time.Time{})
+	for i := 0; i < 4096; i++ {
+		if err := c.SetReadDeadline(time.Now().Add(time.Millisecond)); err != nil {
+			return err
+		}
+		if _, _, err := c.ReadFromUDP(buf); err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				return nil
+			}
+			return err
+		}
+	}
+	return fmt.Errorf("RTP still arriving after rejected PLAY")
+}
+
+// discardBeforePlay drains queued packets and synchronizes with each active
+// reader before retrying PLAY. A channel-only drain can miss a datagram
+// still in the socket or a reader blocked on a full queue.
+func (t *udpTransport) discardBeforePlay(deadline time.Time) error {
+	now := time.Now()
+	for _, c := range t.rtpReaders {
+		if err := c.SetReadDeadline(now); err != nil {
+			return err
+		}
+	}
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	for pending := len(t.rtpReaders); pending > 0; {
+		select {
+		case <-timer.C:
+			// A late boundary marker must never be treated as media on a later PLAY.
+			t.close()
+			return os.ErrDeadlineExceeded
+		case p := <-t.packets:
+			if p.stream < 0 {
+				pending--
+			}
+		case err := <-t.errc:
+			return err
+		case <-t.done:
+			return net.ErrClosed
+		}
+	}
+	for n := len(t.reports); n > 0; n-- {
+		<-t.reports
+	}
+	return nil
+}
+
+// writeRTCP sends an RTCP packet of stream i to the server's RTCP port.
+func (t *udpTransport) writeRTCP(i int, data []byte) error {
+	select {
+	case <-t.done:
+		return net.ErrClosed
+	default:
+	}
+	t.mu.Lock()
+	p, ok := t.rtcp[i]
+	t.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("rtsp: stream %d: server RTCP port unknown", i)
+	}
+	_, err := p.conn.WriteToUDP(data, p.addr)
+	return err
 }
 
 // fail reports that the RTSP connection broke.
@@ -118,6 +244,12 @@ func (t *udpTransport) close() {
 	t.wg.Wait()
 }
 
+type udpTimeout time.Duration
+
+func (d udpTimeout) Error() string {
+	return fmt.Sprintf("rtsp: no RTP over UDP for %v", time.Duration(d))
+}
+
 // next waits for an RTP packet. timeout 0 waits forever.
 func (t *udpTransport) next(timeout time.Duration) (udpPacket, error) {
 	var expired <-chan time.Time
@@ -132,7 +264,7 @@ func (t *udpTransport) next(timeout time.Duration) (udpPacket, error) {
 	case err := <-t.errc:
 		return udpPacket{}, err
 	case <-expired:
-		return udpPacket{}, fmt.Errorf("rtsp: no RTP over UDP for %v", timeout)
+		return udpPacket{}, udpTimeout(timeout)
 	case <-t.done:
 		return udpPacket{}, net.ErrClosed
 	}
@@ -169,24 +301,6 @@ func sourceIP(transport string) net.IP {
 // validRTP is the check parseBlockHeader does for interleaved packets.
 func (self *Stream) validRTP(p []byte) bool {
 	return len(p) >= 12 && p[0]&0xc0 == 0x80 && int(p[1]&0x7f) == self.Sdp.PayloadType
-}
-
-// drainRTSP reads the RTSP answers (keep-alives, PLAY) while the media
-// comes over UDP, and reports when the connection breaks. Read timeouts
-// are normal here: the connection is idle between keep-alives.
-func (self *Client) drainRTSP() {
-	for {
-		_, err := self.poll()
-		if err == nil {
-			continue
-		}
-		var ne net.Error
-		if errors.As(err, &ne) && ne.Timeout() {
-			continue
-		}
-		self.udp.fail(fmt.Errorf("rtsp: connection: %w", err))
-		return
-	}
 }
 
 // udpKeepAlive is the keep-alive period over UDP when none is set: the

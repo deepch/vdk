@@ -1,7 +1,7 @@
 # vdk — Video Development Kit
 
 vdk (Video Development Kit) is a Go library of pure-Go building blocks for
-video streaming servers: RTSP, RTMP and DVRIP clients, MP4, fMP4, MPEG-TS,
+video streaming servers: RTSP, RTMP, SRT and DVRIP clients, MP4, fMP4, MPEG-TS,
 FLV and Matroska (MKV) containers, a WebRTC muxer, H.264,
 H.265, AAC and Opus parsers, and a GOP-aware fan-out queue. No cgo is
 needed except for the optional ffmpeg bindings.
@@ -43,7 +43,8 @@ flowchart TB
         mkvr["format/mkv"]
         dvrip["format/dvrip<br/>DVRIP cameras"]
         whip["format/whip<br/>WHIP ingest (OBS)"]
-        rtsp ~~~ rtmp ~~~ mp4r ~~~ tsr ~~~ flvr ~~~ mkvr ~~~ dvrip ~~~ whip
+        srt["format/srt<br/>MPEG-TS over SRT"]
+        rtsp ~~~ rtmp ~~~ mp4r ~~~ tsr ~~~ flvr ~~~ mkvr ~~~ dvrip ~~~ whip ~~~ srt
     end
 
     pkt(("av.Packet<br/>+ []av.CodecData"))
@@ -66,7 +67,8 @@ flowchart TB
         tsw["format/ts<br/>HLS segments"]
         rtmpw["format/rtmp<br/>publish"]
         mkvw["format/mkv<br/>file or live"]
-        webrtc ~~~ mp4w ~~~ fmp4 ~~~ hlsw ~~~ tsw ~~~ rtmpw ~~~ mkvw
+        whepw["format/whep<br/>WHEP playback"]
+        webrtc ~~~ mp4w ~~~ fmp4 ~~~ hlsw ~~~ tsw ~~~ rtmpw ~~~ mkvw ~~~ whepw
     end
 
     in --> pkt --> mid --> out
@@ -120,7 +122,7 @@ UDP by itself when the server answers `461 Unsupported Transport`. For
 ### Copy anything to anything
 
 ```go
-format.RegisterAll() // mp4, ts, flv, rtmp, rtsp, aac, mkv, webm, dvrip handlers
+format.RegisterAll() // mp4, ts, flv, rtmp, rtsp, aac, mkv, webm, dvrip, srt handlers
 
 src, _ := avutil.Open("rtsp://192.168.1.10/stream")
 dst, _ := avutil.Create("out.ts")
@@ -224,6 +226,8 @@ vdk
 │   ├── rtsp/       RTSP client (TCP, UDP, RTSPS, MPEG-TS over RTP)
 │   ├── webrtcv4/   WebRTC muxer on pion/webrtc v4
 │   ├── whip/       WHIP ingest server: OBS or a browser publishes, av.Packet out
+│   ├── whep/       WHEP server: WebRTC playback over plain HTTP
+│   ├── srt/        SRT client and listener: MPEG-TS over SRT, av.Packet out
 │   ├── mp4/ fmp4/  MP4 files; fragmented MP4 for MSE and LL-HLS
 │   ├── hls/        live HLS and LL-HLS server: fMP4 segments, parts, blocking reload
 │   ├── ts/         MPEG-TS mux and demux (push or pull)
@@ -246,19 +250,42 @@ vdk
 | `format/rtsp` | **recommended RTSP client** | whole access units, H.264/H.265/AAC/G.711/Opus/MPEG-TS, TCP, UDP, RTSPS |
 | `format/webrtcv4` | **recommended WebRTC muxer** | browsers, pion/webrtc v4, H.264/H.265/Opus/G.711 |
 | `format/whip` | new | WHIP ingest (RFC 9725) as an `http.Handler`: OBS, browsers or gstreamer publish H.264 with Opus/G.711; each session is an `av.Demuxer` |
+| `format/whep` | new | WHEP playback as an `http.Handler`: POST an SDP offer, 201 with the answer and a `Location`, DELETE to hang up; H.264, G.711, Opus; Bearer token |
+| `format/srt` | new | MPEG-TS over SRT (caller or listener, passphrase, stream id) on [datarhei/gosrt](https://github.com/datarhei/gosrt): H.264, H.265, AAC; rtspv2-style `Dial`/`DialContext`, packet queue and signals, `relay.DialSRT` for `av/relay`, or `avutil.Open("srt://...")` |
 | `format/mp4` | stable | MP4 files (H.264, AAC, G.711 A-law/µ-law as `alaw`/`ulaw`) |
 | `format/fmp4` | stable | fragmented MP4 (H.264, H.265, AAC, Opus, G.711): MSE players, HLS, LL-HLS parts; browsers do not play G.711, so `format/hls` leaves it out |
 | `format/hls` | stable | live HLS / LL-HLS from any packet source, as an `http.Handler` |
-| `format/ts` | stable | MPEG-TS files, TS demuxing |
+| `format/ts` | stable | MPEG-TS files, TS demuxing (H.264, H.265, AAC) |
 | `format/flv`, `format/rtmp` | stable | RTMP ingest and publish; `rtmps://`; H.264, H.265 as Enhanced RTMP (`hvc1`, as YouTube and ffmpeg expect), AAC, G.711 A-law/µ-law |
 | `format/mkv` | stable | Matroska read and write: H.264, H.265, AAC, G.711 A-law/µ-law, PCM, Opus; files with Cues and duration, or a live stream to any `io.Writer`; `.webm` read only |
 | `format/dvrip` | stable | DVRIP (Xiongmai) cameras: `dvrip://` URLs, H.264/H.265 and G.711 A-law, `Client.Record` to Matroska |
 | `format/aac` | stable | raw ADTS AAC |
-| `format/rtspv2` | legacy | channel-based RTSP client used by older projects; replay and proxy modes |
+| `format/rtspv2` | legacy | channel-based RTSP client with replay and proxy modes. Use `client.CodecDataSnapshot()` at startup and after `SignalCodecUpdate`. Direct reads of `client.CodecData` can race with later updates. Treat codec values and their byte slices as read-only. |
 | `format/webrtcv3` | legacy | pion v3 muxer; depends on `pion/dtls/v2`, which has unfixed advisories. Move to `webrtcv4` |
 | `format/webrtc` | legacy | first WebRTC muxer |
 | `format/mp4f`, `format/mp4m`, `format/mse`, `format/nvr`, `format/raw` | special-purpose | fMP4 writers used by RTSPtoWeb, MSE over HTTP, NVR storage, raw dumps; `mp4f` writes G.711 only after `SetG711(true)` |
-| `cgo/ffmpeg`, `av/transcode` | optional | decoding and audio transcoding; needs ffmpeg headers and cgo |
+| `cgo/ffmpeg`, `av/transcode` | optional | in-process H.264 decoding to `image.YCbCr`, audio decoding, encoding and resampling (FFmpeg 4.0 or newer, libswresample); needs cgo and the FFmpeg development packages, see below |
+
+### The optional FFmpeg bindings
+
+`cgo/ffmpeg` is the only package that uses cgo. Nothing else in vdk
+imports it, so `go get github.com/deepch/vdk` and building any other
+package never need FFmpeg. A program that imports `cgo/ffmpeg` needs a C
+compiler, pkg-config and the FFmpeg development packages (FFmpeg 4.0 or
+newer; CI tests 4.4, 5.1, 6.1, 7.1 and 9.1):
+
+```sh
+# Debian, Ubuntu
+sudo apt install gcc pkg-config libavcodec-dev libavutil-dev libswresample-dev
+# macOS
+brew install pkg-config ffmpeg
+# Alpine
+apk add gcc musl-dev pkgconf ffmpeg-dev
+```
+
+Without them the build stops with `libavcodec/avcodec.h: No such file or
+directory` or `Package libavcodec was not found in the pkg-config search
+path`. See [cgo/ffmpeg](cgo/ffmpeg) for details.
 
 ## Projects built on vdk
 
@@ -270,6 +297,7 @@ production.
 | **Into the browser** | |
 | [RTSPtoWeb](https://github.com/deepch/RTSPtoWeb) | RTSP cameras onto a web page: WebRTC, MSE, HLS, LL-HLS, with a web UI and API |
 | [RTSPtoWebRTC](https://github.com/deepch/RTSPtoWebRTC) | RTSP into the browser over WebRTC |
+| [RTSPtoWHEP](https://github.com/deepch/RTSPtoWHEP) | RTSP cameras as WHEP endpoints, for browsers and any WHEP player |
 | [RTSPtoWSMP4f](https://github.com/deepch/RTSPtoWSMP4f) | fMP4 over WebSocket, played with MSE |
 | [DVRIPtoWebRTC](https://github.com/deepch/DVRIPtoWebRTC) | DVRIP (Xiongmai) cameras into the browser over WebRTC |
 | [RTMPtoWebRTC](https://github.com/deepch/RTMPtoWebRTC) | RTMP into the browser over WebRTC |

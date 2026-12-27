@@ -12,7 +12,7 @@ go run ./example/rtsp-to-webrtc -listen :8080 rtsp://user:pass@192.168.1.10/stre
 
 Inputs are opened with [av/avutil](../av/avutil), so wherever an example reads
 "a file or a URL" it takes `.mp4`, `.ts`, `.flv`, `.mkv`, `.webm`, `.aac` and
-`rtsp://`, `rtmp://` and `dvrip://` URLs.
+`rtsp://`, `rtmp://`, `srt://` and `dvrip://` URLs.
 
 ## Inspect streams and codecs
 
@@ -24,6 +24,7 @@ Inputs are opened with [av/avutil](../av/avutil), so wherever an example reads
 | [rtsp-sdp](rtsp-sdp) | The SDP of an RTSP server (DESCRIBE only, nothing is played) |
 | [rtmp-info](rtmp-info) | Tracks, first-packet statistics and bytes of an RTMP stream |
 | [dvrip-info](dvrip-info) | Tracks and first-packet statistics of a DVR-IP camera |
+| [srt-info](srt-info) | Tracks and first-packet statistics of MPEG-TS over SRT, caller or listener |
 | [h264-sps](h264-sps) | Decode H.264 SPS/PPS: profile, level, size, frame rate, avc1 tag |
 | [h265-sps](h265-sps) | Decode H.265 VPS/SPS/PPS: profile, tier, level, size, hvc1 tag |
 | [h264-nalus](h264-nalus) | NAL units and slice types of every H.264/H.265 frame |
@@ -121,9 +122,11 @@ The first word groups related examples in a directory listing.
   [ffmpeg-transcode](ffmpeg-transcode), which pipe media through it.
 - [ffmpeg-audio-transcode](ffmpeg-audio-transcode) and
   [ffmpeg-decode-jpeg](ffmpeg-decode-jpeg) use the cgo bindings in
-  [cgo/ffmpeg](../cgo/ffmpeg) and build only with `-tags ffmpeg`, cgo and the
-  FFmpeg 4.x development libraries (with libavresample). Without the tag
-  they are skipped by `go build ./example/...`.
+  [cgo/ffmpeg](../cgo/ffmpeg) and build only with `-tags ffmpeg`, cgo,
+  pkg-config and the FFmpeg 4.0 or newer development libraries
+  (`apt install pkg-config libavcodec-dev libavutil-dev libswresample-dev`,
+  `brew install pkg-config ffmpeg`). Without the tag they are skipped by
+  `go build ./example/...`; CI tests them with the tag.
 
 ## Tests
 

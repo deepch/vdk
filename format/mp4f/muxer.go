@@ -425,6 +425,18 @@ func (element *Muxer) WritePacket4(pkt av.Packet) error {
 	}
 	return stream.writePacketV4(pkt)
 }
+
+// v4Ticks rounds AAC timestamps to the nearest sample, recovering the
+// fraction lost when a sample count is converted to whole nanoseconds.
+// Split off whole seconds so long-running streams do not overflow.
+func (element *Stream) v4Ticks(tm time.Duration) int64 {
+	if element.Type() != av.AAC || tm < 0 {
+		return element.timeToTs(tm)
+	}
+	seconds, ns := int64(tm/time.Second), int64(tm%time.Second)
+	return seconds*element.timeScale + (ns*element.timeScale+int64(time.Second)/2)/int64(time.Second)
+}
+
 func (element *Stream) writePacketV4(pkt av.Packet) error {
 	//pkt.Data = pkt.Data[4:]
 	defaultFlags := fmp4io.SampleNonKeyframe
@@ -442,7 +454,7 @@ func (element *Stream) writePacketV4(pkt av.Packet) error {
 				DecodeTime: &mp4fio.TrackFragDecodeTime{
 					Version: 1,
 					Flags:   0,
-					Time:    uint64(element.timeToTs(pkt.Time)),
+					Time:    uint64(element.v4Ticks(pkt.Time)),
 				},
 				Run: &mp4fio.TrackFragRun{
 					Flags:            0x000b05,
@@ -454,8 +466,9 @@ func (element *Stream) writePacketV4(pkt av.Packet) error {
 		}
 		element.buffer = []byte{0x00, 0x00, 0x00, 0x00, 0x6d, 0x64, 0x61, 0x74}
 	}
+	duration := element.v4Ticks(pkt.Duration)
 	runEnrty := mp4io.TrackFragRunEntry{
-		Duration: uint32(element.timeToTs(pkt.Duration)),
+		Duration: uint32(duration),
 		Size:     uint32(len(pkt.Data)),
 		Cts:      uint32(element.timeToTs(pkt.CompositionTime)),
 		Flags:    uint32(defaultFlags),
@@ -464,7 +477,7 @@ func (element *Stream) writePacketV4(pkt av.Packet) error {
 	element.moof.Tracks[0].Run.Entries = append(element.moof.Tracks[0].Run.Entries, runEnrty)
 	element.buffer = append(element.buffer, pkt.Data...)
 	element.sampleIndex++
-	element.dts += element.timeToTs(pkt.Duration)
+	element.dts += duration
 
 	return nil
 }

@@ -2,13 +2,6 @@ package ffmpeg
 
 /*
 #include "ffmpeg.h"
-int wrap_avcodec_decode_audio4(AVCodecContext *ctx, AVFrame *frame, void *data, int size, int *got) {
-	struct AVPacket pkt = {.data = data, .size = size};
-	return avcodec_decode_audio4(ctx, frame, got, &pkt);
-}
-int wrap_avresample_convert(AVAudioResampleContext *avr, int *out, int outsize, int outcount, int *in, int insize, int incount) {
-	return avresample_convert(avr, (void *)out, outsize, outcount, (void *)in, insize, incount);
-}
 */
 import "C"
 import (
@@ -24,143 +17,133 @@ import (
 
 const debug = false
 
-func avOptSetInt(obj unsafe.Pointer, name string, val C.int64_t) {
-	cname := C.CString(name)
-	defer C.free(unsafe.Pointer(cname))
-	C.av_opt_set_int(obj, cname, val, 0)
-}
-
+// Resampler converts audio frames to OutSampleFormat, OutChannelLayout
+// and OutSampleRate with libswresample. The input format may change
+// between frames: the samples still buffered for the old format come out
+// first. It is not safe for concurrent use.
 type Resampler struct {
 	inSampleFormat, OutSampleFormat   av.SampleFormat
 	inChannelLayout, OutChannelLayout av.ChannelLayout
 	inSampleRate, OutSampleRate       int
-	avr                               *C.AVAudioResampleContext
+	swr                               *C.SwrContext
 }
 
+// planes gives the number of data planes and the bytes per sample in each.
+func planes(f av.SampleFormat, ch av.ChannelLayout) (n, bytesPerSample int) {
+	if f.IsPlanar() {
+		return ch.Count(), f.BytesPerSample()
+	}
+	return 1, f.BytesPerSample() * ch.Count()
+}
+
+// convert runs swr_convert; in.SampleCount == 0 drains the samples
+// libswresample buffers.
+func (self *Resampler) convert(in av.AudioFrame) (out av.AudioFrame, err error) {
+	var pin runtime.Pinner
+	defer pin.Unpin()
+
+	var inData []*C.uint8_t
+	if in.SampleCount > 0 {
+		n, bps := planes(self.inSampleFormat, self.inChannelLayout)
+		if len(in.Data) < n {
+			return out, fmt.Errorf("ffmpeg: resample: %d data planes, %v %v needs %d", len(in.Data), in.SampleFormat, in.ChannelLayout, n)
+		}
+		inData = make([]*C.uint8_t, n)
+		for i := range inData {
+			if len(in.Data[i]) < in.SampleCount*bps {
+				return out, fmt.Errorf("ffmpeg: resample: plane %d has %d bytes for %d samples", i, len(in.Data[i]), in.SampleCount)
+			}
+			p := &in.Data[i][0]
+			pin.Pin(p)
+			inData[i] = (*C.uint8_t)(unsafe.Pointer(p))
+		}
+	}
+
+	outCount := int(C.swr_get_out_samples(self.swr, C.int(in.SampleCount)))
+	out.SampleFormat = self.OutSampleFormat
+	out.ChannelLayout = self.OutChannelLayout
+	out.SampleRate = self.OutSampleRate
+	if outCount <= 0 {
+		return
+	}
+	n, bps := planes(self.OutSampleFormat, self.OutChannelLayout)
+	out.Data = make([][]byte, n)
+	outData := make([]*C.uint8_t, n)
+	for i := range out.Data {
+		out.Data[i] = make([]byte, outCount*bps)
+		pin.Pin(&out.Data[i][0])
+		outData[i] = (*C.uint8_t)(unsafe.Pointer(&out.Data[i][0]))
+	}
+	var inPtr **C.uint8_t
+	if len(inData) > 0 {
+		inPtr = &inData[0]
+	}
+	ret := C.ff_swr_convert(self.swr, &outData[0], C.int(outCount), inPtr, C.int(in.SampleCount))
+	if ret < 0 {
+		return out, averror("swr_convert", ret)
+	}
+	out.SampleCount = int(ret)
+	for i := range out.Data {
+		out.Data[i] = out.Data[i][:out.SampleCount*bps]
+	}
+	return
+}
+
+// Resample converts one frame. The result may hold fewer or more samples
+// than the input scaled by the rate ratio: libswresample keeps a few
+// samples for the filter.
 func (self *Resampler) Resample(in av.AudioFrame) (out av.AudioFrame, err error) {
-	formatChange := in.SampleRate != self.inSampleRate || in.SampleFormat != self.inSampleFormat || in.ChannelLayout != self.inChannelLayout
+	formatChange := self.swr == nil || in.SampleRate != self.inSampleRate || in.SampleFormat != self.inSampleFormat || in.ChannelLayout != self.inChannelLayout
 
 	var flush av.AudioFrame
-
 	if formatChange {
-		if self.avr != nil {
-			outChannels := self.OutChannelLayout.Count()
-			if !self.OutSampleFormat.IsPlanar() {
-				outChannels = 1
-			}
-			outData := make([]*C.uint8_t, outChannels)
-			outSampleCount := int(C.avresample_get_out_samples(self.avr, C.int(in.SampleCount)))
-			outLinesize := outSampleCount * self.OutSampleFormat.BytesPerSample()
-			flush.Data = make([][]byte, outChannels)
-			for i := 0; i < outChannels; i++ {
-				flush.Data[i] = make([]byte, outLinesize)
-				outData[i] = (*C.uint8_t)(unsafe.Pointer(&flush.Data[i][0]))
-			}
-			flush.ChannelLayout = self.OutChannelLayout
-			flush.SampleFormat = self.OutSampleFormat
-			flush.SampleRate = self.OutSampleRate
-
-			convertSamples := int(C.wrap_avresample_convert(
-				self.avr,
-				(*C.int)(unsafe.Pointer(&outData[0])), C.int(outLinesize), C.int(outSampleCount),
-				nil, C.int(0), C.int(0),
-			))
-			if convertSamples < 0 {
-				err = fmt.Errorf("ffmpeg: avresample_convert_frame failed")
+		if self.swr != nil {
+			if flush, err = self.convert(av.AudioFrame{}); err != nil {
 				return
 			}
-			flush.SampleCount = convertSamples
-			if convertSamples < outSampleCount {
-				for i := 0; i < outChannels; i++ {
-					flush.Data[i] = flush.Data[i][:convertSamples*self.OutSampleFormat.BytesPerSample()]
-				}
-			}
-
-			//fmt.Println("flush:", "outSampleCount", outSampleCount, "convertSamples", convertSamples, "datasize", len(flush.Data[0]))
 		} else {
 			runtime.SetFinalizer(self, func(self *Resampler) {
 				self.Close()
 			})
 		}
-
-		C.avresample_free(&self.avr)
+		C.swr_free(&self.swr)
 		self.inSampleFormat = in.SampleFormat
 		self.inSampleRate = in.SampleRate
 		self.inChannelLayout = in.ChannelLayout
-		avr := C.avresample_alloc_context()
-		avOptSetInt(unsafe.Pointer(avr), "in_channel_layout", C.int64_t(channelLayoutAV2FF(self.inChannelLayout)))
-		avOptSetInt(unsafe.Pointer(avr), "out_channel_layout", C.int64_t(channelLayoutAV2FF(self.OutChannelLayout)))
-		avOptSetInt(unsafe.Pointer(avr), "in_sample_rate", C.int64_t(self.inSampleRate))
-		avOptSetInt(unsafe.Pointer(avr), "out_sample_rate", C.int64_t(self.OutSampleRate))
-		avOptSetInt(unsafe.Pointer(avr), "in_sample_fmt", C.int64_t(sampleFormatAV2FF(self.inSampleFormat)))
-		avOptSetInt(unsafe.Pointer(avr), "out_sample_fmt", C.int64_t(sampleFormatAV2FF(self.OutSampleFormat)))
-		C.avresample_open(avr)
-		self.avr = avr
-	}
-
-	var inChannels, inLinesize int
-	inSampleCount := in.SampleCount
-	if !self.inSampleFormat.IsPlanar() {
-		inChannels = 1
-		inLinesize = inSampleCount * in.SampleFormat.BytesPerSample() * self.inChannelLayout.Count()
-	} else {
-		inChannels = self.inChannelLayout.Count()
-		inLinesize = inSampleCount * in.SampleFormat.BytesPerSample()
-	}
-	inData := make([]*C.uint8_t, inChannels)
-	for i := 0; i < inChannels; i++ {
-		inData[i] = (*C.uint8_t)(unsafe.Pointer(&in.Data[i][0]))
-	}
-
-	var outChannels, outLinesize, outBytesPerSample int
-	outSampleCount := int(C.avresample_get_out_samples(self.avr, C.int(in.SampleCount)))
-	if !self.OutSampleFormat.IsPlanar() {
-		outChannels = 1
-		outBytesPerSample = self.OutSampleFormat.BytesPerSample() * self.OutChannelLayout.Count()
-		outLinesize = outSampleCount * outBytesPerSample
-	} else {
-		outChannels = self.OutChannelLayout.Count()
-		outBytesPerSample = self.OutSampleFormat.BytesPerSample()
-		outLinesize = outSampleCount * outBytesPerSample
-	}
-	outData := make([]*C.uint8_t, outChannels)
-	out.Data = make([][]byte, outChannels)
-	for i := 0; i < outChannels; i++ {
-		out.Data[i] = make([]byte, outLinesize)
-		outData[i] = (*C.uint8_t)(unsafe.Pointer(&out.Data[i][0]))
-	}
-	out.ChannelLayout = self.OutChannelLayout
-	out.SampleFormat = self.OutSampleFormat
-	out.SampleRate = self.OutSampleRate
-
-	convertSamples := int(C.wrap_avresample_convert(
-		self.avr,
-		(*C.int)(unsafe.Pointer(&outData[0])), C.int(outLinesize), C.int(outSampleCount),
-		(*C.int)(unsafe.Pointer(&inData[0])), C.int(inLinesize), C.int(inSampleCount),
-	))
-	if convertSamples < 0 {
-		err = fmt.Errorf("ffmpeg: avresample_convert_frame failed")
-		return
-	}
-
-	out.SampleCount = convertSamples
-	if convertSamples < outSampleCount {
-		for i := 0; i < outChannels; i++ {
-			out.Data[i] = out.Data[i][:convertSamples*outBytesPerSample]
+		self.swr = C.ff_swr_new(
+			channelLayoutAV2FF(self.inChannelLayout), C.int(sampleFormatAV2FF(self.inSampleFormat)), C.int(self.inSampleRate),
+			channelLayoutAV2FF(self.OutChannelLayout), C.int(sampleFormatAV2FF(self.OutSampleFormat)), C.int(self.OutSampleRate),
+		)
+		if self.swr == nil {
+			err = fmt.Errorf("ffmpeg: resampler %v %v %d -> %v %v %d: swr_init failed",
+				in.SampleFormat, in.ChannelLayout, in.SampleRate, self.OutSampleFormat, self.OutChannelLayout, self.OutSampleRate)
+			return
 		}
 	}
 
-	if flush.SampleCount > 0 {
-		out = flush.Concat(out)
+	if in.SampleCount == 0 {
+		return flush, nil
 	}
-
+	if out, err = self.convert(in); err != nil {
+		return
+	}
+	if flush.SampleCount > 0 {
+		if out.SampleCount > 0 {
+			out = flush.Concat(out)
+		} else {
+			out = flush
+		}
+	}
 	return
 }
 
+// Close frees the resampler.
 func (self *Resampler) Close() {
-	C.avresample_free(&self.avr)
+	C.swr_free(&self.swr)
 }
 
+// AudioEncoder encodes audio frames, resampling them first when their
+// format differs from the encoder's. It is not safe for concurrent use.
 type AudioEncoder struct {
 	ff               *ffctx
 	SampleRate       int
@@ -171,6 +154,7 @@ type AudioEncoder struct {
 	framebuf         av.AudioFrame
 	codecData        av.AudioCodecData
 	resampler        *Resampler
+	pts              int64
 }
 
 func sampleFormatAV2FF(sampleFormat av.SampleFormat) (ffsamplefmt int32) {
@@ -252,8 +236,8 @@ func (self *AudioEncoder) SetOption(key string, val interface{}) (err error) {
 	if key == "profile" {
 		csval := C.CString(sval)
 		defer C.free(unsafe.Pointer(csval))
-		ff.profile = C.avcodec_profile_name_to_int(ff.codec, csval)
-		if ff.profile == C.FF_PROFILE_UNKNOWN {
+		ff.profile = C.ff_profile_name_to_int(ff.codec, csval)
+		if ff.profile == C.FF_PROFILE_NONE {
 			err = fmt.Errorf("ffmpeg: profile `%s` invalid", sval)
 			return
 		}
@@ -288,18 +272,17 @@ func (self *AudioEncoder) GetOption(key string, val interface{}) (err error) {
 	return
 }
 
+// Setup opens the encoder; Encode and CodecData call it when needed. The
+// unset fields get defaults: the encoder's first sample format, 44100 Hz
+// and stereo.
 func (self *AudioEncoder) Setup() (err error) {
 	ff := &self.ff.ff
 
 	ff.frame = C.av_frame_alloc()
 
 	if self.SampleFormat == av.SampleFormat(0) {
-		self.SampleFormat = sampleFormatFF2AV(*ff.codec.sample_fmts)
+		self.SampleFormat = sampleFormatFF2AV(int32(C.ff_default_sample_fmt(ff.codecCtx, ff.codec)))
 	}
-
-	//if self.Bitrate == 0 {
-	//	self.Bitrate = 80000
-	//}
 	if self.SampleRate == 0 {
 		self.SampleRate = 44100
 	}
@@ -309,18 +292,21 @@ func (self *AudioEncoder) Setup() (err error) {
 
 	ff.codecCtx.sample_fmt = sampleFormatAV2FF(self.SampleFormat)
 	ff.codecCtx.sample_rate = C.int(self.SampleRate)
+	ff.codecCtx.time_base = C.AVRational{num: 1, den: C.int(self.SampleRate)}
 	ff.codecCtx.bit_rate = C.int64_t(self.Bitrate)
-	ff.codecCtx.channel_layout = channelLayoutAV2FF(self.ChannelLayout)
+	C.ff_set_ctx_layout(ff.codecCtx, channelLayoutAV2FF(self.ChannelLayout))
 	ff.codecCtx.strict_std_compliance = C.FF_COMPLIANCE_EXPERIMENTAL
 	ff.codecCtx.flags = C.AV_CODEC_FLAG_GLOBAL_HEADER
 	ff.codecCtx.profile = ff.profile
 
-	if C.avcodec_open2(ff.codecCtx, ff.codec, nil) != 0 {
-		err = fmt.Errorf("ffmpeg: encoder: avcodec_open2 failed")
+	if ret := C.ff_open(ff); ret < 0 {
+		err = averror("encoder: avcodec_open2", ret)
 		return
 	}
 	self.SampleFormat = sampleFormatFF2AV(ff.codecCtx.sample_fmt)
-	self.FrameSampleCount = int(ff.codecCtx.frame_size)
+	if ff.codec.capabilities&C.AV_CODEC_CAP_VARIABLE_FRAME_SIZE == 0 {
+		self.FrameSampleCount = int(ff.codecCtx.frame_size)
+	}
 
 	extradata := C.GoBytes(unsafe.Pointer(ff.codecCtx.extradata), ff.codecCtx.extradata_size)
 
@@ -363,42 +349,43 @@ func (self *AudioEncoder) CodecData() (codec av.AudioCodecData, err error) {
 	return
 }
 
-func (self *AudioEncoder) encodeOne(frame av.AudioFrame) (gotpkt bool, pkt []byte, err error) {
+// encodeOne sends one frame and returns the packets the encoder has ready.
+func (self *AudioEncoder) encodeOne(frame av.AudioFrame) (pkts [][]byte, err error) {
 	if err = self.prepare(); err != nil {
 		return
 	}
 
 	ff := &self.ff.ff
-
-	cpkt := C.AVPacket{}
-	cgotpkt := C.int(0)
-	audioFrameAssignToFF(frame, ff.frame)
-
-	if false {
-		farr := []string{}
-		for i := 0; i < len(frame.Data[0])/4; i++ {
-			var f *float64 = (*float64)(unsafe.Pointer(&frame.Data[0][i*4]))
-			farr = append(farr, fmt.Sprintf("%.8f", *f))
-		}
-		fmt.Println(farr)
+	if err = audioFrameAssignToFF(frame, ff.frame); err != nil {
+		return
 	}
-	cerr := C.avcodec_encode_audio2(ff.codecCtx, &cpkt, ff.frame, &cgotpkt)
-	if cerr < C.int(0) {
-		err = fmt.Errorf("ffmpeg: avcodec_encode_audio2 failed: %d", cerr)
+	ff.frame.pts = C.int64_t(self.pts)
+	self.pts += int64(frame.SampleCount)
+	ret := C.avcodec_send_frame(ff.codecCtx, ff.frame)
+	C.av_frame_unref(ff.frame)
+	if ret < 0 {
+		err = averror("avcodec_send_frame", ret)
 		return
 	}
 
-	if cgotpkt != 0 {
-		gotpkt = true
-		pkt = C.GoBytes(unsafe.Pointer(cpkt.data), cpkt.size)
-		C.av_packet_unref(&cpkt)
-
+	cpkt := C.av_packet_alloc()
+	defer C.av_packet_free(&cpkt)
+	for {
+		ret = C.avcodec_receive_packet(ff.codecCtx, cpkt)
+		if C.ff_is_eagain(ret) != 0 || C.ff_is_eof(ret) != 0 {
+			return
+		}
+		if ret < 0 {
+			err = averror("avcodec_receive_packet", ret)
+			return
+		}
+		pkt := C.GoBytes(unsafe.Pointer(cpkt.data), cpkt.size)
+		C.av_packet_unref(cpkt)
+		pkts = append(pkts, pkt)
 		if debug {
 			fmt.Println("ffmpeg: Encode", frame.SampleCount, frame.SampleRate, frame.ChannelLayout, frame.SampleFormat, "len", len(pkt))
 		}
 	}
-
-	return
 }
 
 func (self *AudioEncoder) resample(in av.AudioFrame) (out av.AudioFrame, err error) {
@@ -415,10 +402,14 @@ func (self *AudioEncoder) resample(in av.AudioFrame) (out av.AudioFrame, err err
 	return
 }
 
+// Encode encodes a frame of any format and returns the packets ready so
+// far: encoders such as AAC hold back a few frames.
 func (self *AudioEncoder) Encode(frame av.AudioFrame) (pkts [][]byte, err error) {
-	var gotpkt bool
-	var pkt []byte
+	var out [][]byte
 
+	if err = self.prepare(); err != nil {
+		return
+	}
 	if frame.SampleFormat != self.SampleFormat || frame.ChannelLayout != self.ChannelLayout || frame.SampleRate != self.SampleRate {
 		if frame, err = self.resample(frame); err != nil {
 			return
@@ -433,26 +424,23 @@ func (self *AudioEncoder) Encode(frame av.AudioFrame) (pkts [][]byte, err error)
 		}
 		for self.framebuf.SampleCount >= self.FrameSampleCount {
 			frame := self.framebuf.Slice(0, self.FrameSampleCount)
-			if gotpkt, pkt, err = self.encodeOne(frame); err != nil {
+			if out, err = self.encodeOne(frame); err != nil {
 				return
 			}
-			if gotpkt {
-				pkts = append(pkts, pkt)
-			}
+			pkts = append(pkts, out...)
 			self.framebuf = self.framebuf.Slice(self.FrameSampleCount, self.framebuf.SampleCount)
 		}
-	} else {
-		if gotpkt, pkt, err = self.encodeOne(frame); err != nil {
+	} else if frame.SampleCount > 0 {
+		if out, err = self.encodeOne(frame); err != nil {
 			return
 		}
-		if gotpkt {
-			pkts = append(pkts, pkt)
-		}
+		pkts = append(pkts, out...)
 	}
 
 	return
 }
 
+// Close frees the encoder.
 func (self *AudioEncoder) Close() {
 	freeFFCtx(self.ff)
 	if self.resampler != nil {
@@ -461,43 +449,49 @@ func (self *AudioEncoder) Close() {
 	}
 }
 
-func audioFrameAssignToAVParams(f *C.AVFrame, frame *av.AudioFrame) {
-	frame.SampleFormat = sampleFormatFF2AV(int32(f.format))
-	frame.ChannelLayout = channelLayoutFF2AV(f.channel_layout)
-	frame.SampleRate = int(f.sample_rate)
-}
-
-func audioFrameAssignToAVData(f *C.AVFrame, frame *av.AudioFrame) {
-	frame.SampleCount = int(f.nb_samples)
-	frame.Data = make([][]byte, int(f.channels))
-	for i := 0; i < int(f.channels); i++ {
-		frame.Data[i] = C.GoBytes(unsafe.Pointer(f.data[i]), f.linesize[0])
-	}
-}
-
+// audioFrameAssignToAV copies a decoded frame to Go memory.
 func audioFrameAssignToAV(f *C.AVFrame, frame *av.AudioFrame) {
-	audioFrameAssignToAVParams(f, frame)
-	audioFrameAssignToAVData(f, frame)
-}
-
-func audioFrameAssignToFFParams(frame av.AudioFrame, f *C.AVFrame) {
-	f.format = C.int(sampleFormatAV2FF(frame.SampleFormat))
-	f.channel_layout = channelLayoutAV2FF(frame.ChannelLayout)
-	f.sample_rate = C.int(frame.SampleRate)
-	f.channels = C.int(frame.ChannelLayout.Count())
-}
-
-func audioFrameAssignToFFData(frame av.AudioFrame, f *C.AVFrame) {
-	f.nb_samples = C.int(frame.SampleCount)
+	frame.SampleFormat = sampleFormatFF2AV(int32(f.format))
+	frame.ChannelLayout = channelLayoutFF2AV(C.ff_frame_layout(f))
+	frame.SampleRate = int(f.sample_rate)
+	frame.SampleCount = int(f.nb_samples)
+	// The channel count of the frame, not of the layout, which may
+	// hold channels av.ChannelLayout has no bit for.
+	ch := int(C.ff_frame_channels(f))
+	n, bps := 1, frame.SampleFormat.BytesPerSample()*ch
+	if frame.SampleFormat.IsPlanar() {
+		n, bps = ch, frame.SampleFormat.BytesPerSample()
+	}
+	data := unsafe.Slice(f.extended_data, n)
+	frame.Data = make([][]byte, n)
 	for i := range frame.Data {
-		f.data[i] = (*C.uint8_t)(unsafe.Pointer(&frame.Data[i][0]))
-		f.linesize[i] = C.int(len(frame.Data[i]))
+		frame.Data[i] = C.GoBytes(unsafe.Pointer(data[i]), C.int(frame.SampleCount*bps))
 	}
 }
 
-func audioFrameAssignToFF(frame av.AudioFrame, f *C.AVFrame) {
-	audioFrameAssignToFFParams(frame, f)
-	audioFrameAssignToFFData(frame, f)
+// audioFrameAssignToFF copies frame into buffers that f allocates.
+func audioFrameAssignToFF(frame av.AudioFrame, f *C.AVFrame) error {
+	f.format = C.int(sampleFormatAV2FF(frame.SampleFormat))
+	C.ff_set_frame_layout(f, channelLayoutAV2FF(frame.ChannelLayout))
+	f.sample_rate = C.int(frame.SampleRate)
+	f.nb_samples = C.int(frame.SampleCount)
+	n, bps := planes(frame.SampleFormat, frame.ChannelLayout)
+	if len(frame.Data) < n {
+		return fmt.Errorf("ffmpeg: encode: %d data planes, %v %v needs %d", len(frame.Data), frame.SampleFormat, frame.ChannelLayout, n)
+	}
+	if ret := C.av_frame_get_buffer(f, 0); ret < 0 {
+		return averror("av_frame_get_buffer", ret)
+	}
+	data := unsafe.Slice(f.extended_data, n)
+	size := frame.SampleCount * bps
+	for i := 0; i < n; i++ {
+		if len(frame.Data[i]) < size {
+			C.av_frame_unref(f)
+			return fmt.Errorf("ffmpeg: encode: plane %d has %d bytes for %d samples", i, len(frame.Data[i]), frame.SampleCount)
+		}
+		copy(unsafe.Slice((*byte)(unsafe.Pointer(data[i])), size), frame.Data[i])
+	}
+	return nil
 }
 
 func channelLayoutFF2AV(layout C.uint64_t) (channelLayout av.ChannelLayout) {
@@ -562,6 +556,8 @@ func channelLayoutAV2FF(channelLayout av.ChannelLayout) (layout C.uint64_t) {
 	return
 }
 
+// AudioDecoder decodes audio packets into frames. It is not safe for
+// concurrent use.
 type AudioDecoder struct {
 	ff            *ffctx
 	ChannelLayout av.ChannelLayout
@@ -570,28 +566,31 @@ type AudioDecoder struct {
 	Extradata     []byte
 }
 
+// Setup opens the decoder; NewAudioDecoder calls it.
 func (self *AudioDecoder) Setup() (err error) {
 	ff := &self.ff.ff
 
 	ff.frame = C.av_frame_alloc()
 
-	if len(self.Extradata) > 0 {
-		ff.codecCtx.extradata = (*C.uint8_t)(unsafe.Pointer(&self.Extradata[0]))
-		ff.codecCtx.extradata_size = C.int(len(self.Extradata))
+	if err = self.ff.setExtradata(self.Extradata); err != nil {
+		return
 	}
 	if debug {
 		fmt.Println("ffmpeg: Decoder.Setup Extradata.len", len(self.Extradata))
 	}
 
 	ff.codecCtx.sample_rate = C.int(self.SampleRate)
-	ff.codecCtx.channel_layout = channelLayoutAV2FF(self.ChannelLayout)
-	ff.codecCtx.channels = C.int(self.ChannelLayout.Count())
-	if C.avcodec_open2(ff.codecCtx, ff.codec, nil) != 0 {
-		err = fmt.Errorf("ffmpeg: decoder: avcodec_open2 failed")
+	if self.ChannelLayout != 0 {
+		C.ff_set_ctx_layout(ff.codecCtx, channelLayoutAV2FF(self.ChannelLayout))
+	}
+	if ret := C.ff_open(ff); ret < 0 {
+		err = averror("decoder: avcodec_open2", ret)
 		return
 	}
 	self.SampleFormat = sampleFormatFF2AV(ff.codecCtx.sample_fmt)
-	self.ChannelLayout = channelLayoutFF2AV(ff.codecCtx.channel_layout)
+	if layout := channelLayoutFF2AV(C.ff_ctx_layout(ff.codecCtx)); layout != 0 {
+		self.ChannelLayout = layout
+	}
 	if self.SampleRate == 0 {
 		self.SampleRate = int(ff.codecCtx.sample_rate)
 	}
@@ -599,20 +598,27 @@ func (self *AudioDecoder) Setup() (err error) {
 	return
 }
 
+// Decode decodes one packet. gotframe is false while the decoder needs
+// more packets.
 func (self *AudioDecoder) Decode(pkt []byte) (gotframe bool, frame av.AudioFrame, err error) {
+	if len(pkt) == 0 {
+		return
+	}
 	ff := &self.ff.ff
 
-	cgotframe := C.int(0)
-	cerr := C.wrap_avcodec_decode_audio4(ff.codecCtx, ff.frame, unsafe.Pointer(&pkt[0]), C.int(len(pkt)), &cgotframe)
-	if cerr < C.int(0) {
-		err = fmt.Errorf("ffmpeg: avcodec_decode_audio4 failed: %d", cerr)
+	ret := C.ff_decode(ff.codecCtx, ff.frame, unsafe.Pointer(&pkt[0]), C.int(len(pkt)))
+	if ret < 0 {
+		err = averror("decode audio", ret)
 		return
 	}
 
-	if cgotframe != C.int(0) {
+	if ret > 0 {
 		gotframe = true
 		audioFrameAssignToAV(ff.frame, &frame)
-		frame.SampleRate = self.SampleRate
+		C.av_frame_unref(ff.frame)
+		if frame.SampleRate == 0 {
+			frame.SampleRate = self.SampleRate
+		}
 
 		if debug {
 			fmt.Println("ffmpeg: Decode", frame.SampleCount, frame.SampleRate, frame.ChannelLayout, frame.SampleFormat)
@@ -622,6 +628,7 @@ func (self *AudioDecoder) Decode(pkt []byte) (gotframe bool, frame av.AudioFrame
 	return
 }
 
+// Close frees the decoder.
 func (self *AudioDecoder) Close() {
 	freeFFCtx(self.ff)
 }

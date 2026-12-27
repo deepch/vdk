@@ -9,6 +9,7 @@ import (
 	"github.com/deepch/vdk/format/mp4"
 	"github.com/deepch/vdk/format/rtmp"
 	"github.com/deepch/vdk/format/rtsp"
+	"github.com/deepch/vdk/format/srt"
 	"github.com/deepch/vdk/format/ts"
 )
 
@@ -22,4 +23,5 @@ func RegisterAll() {
 	avutil.DefaultHandlers.Add(mkv.Handler)
 	avutil.DefaultHandlers.Add(mkv.WebMHandler)
 	avutil.DefaultHandlers.Add(dvrip.Handler)
+	avutil.DefaultHandlers.Add(srt.Handler)
 }

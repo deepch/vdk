@@ -39,8 +39,18 @@ func TestMovieFragmenter_SetCodecData(t *testing.T) {
 	_, _, before := f.MovieHeader()
 	original := append([]byte(nil), before...)
 
+	if err := f.SetCodecData([]av.CodecData{nil}); err == nil {
+		t.Fatal("accepted nil codec")
+	}
+	if _, _, header := f.MovieHeader(); !bytes.Equal(header, original) {
+		t.Fatal("failed update changed init")
+	}
+	f.seqNum = 17
 	if err := f.SetCodecData([]av.CodecData{second}); err != nil {
 		t.Fatal(err)
+	}
+	if f.seqNum != 17 {
+		t.Fatal("sequence reset")
 	}
 	_, _, after := f.MovieHeader()
 	if bytes.Equal(after, original) {

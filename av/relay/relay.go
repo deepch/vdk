@@ -1,4 +1,5 @@
-// Package relay keeps one source session (an RTSP camera by default) per
+// Package relay keeps one source session (an RTSP camera, or MPEG-TS over
+// SRT for srt:// URLs) per
 // stream and fans its packets out to any number of viewers.
 //
 // A Hub holds named streams. A stream connects when it is added
@@ -46,7 +47,7 @@ var (
 
 // Config describes one stream source.
 type Config struct {
-	URL          string // rtsp:// or rtsps://
+	URL          string // rtsp://, rtsps:// or srt:// (format/srt URL keys)
 	OnDemand     bool   // connect only while somebody watches
 	DisableAudio bool   // do not set up the audio track
 	Debug        bool   // log the RTSP dialogue
@@ -57,7 +58,7 @@ type Config struct {
 
 // Options tune a Hub. Zero values take the defaults.
 type Options struct {
-	Dial          Dialer        // default DialRTSP
+	Dial          Dialer        // default DialRTSP, DialSRT for srt:// URLs
 	RetryDelay    time.Duration // pause before reconnecting, default 1s
 	IdleTimeout   time.Duration // on-demand stop after no viewers, default 20s
 	PacketTimeout time.Duration // reconnect after source silence, default 20s
@@ -74,7 +75,7 @@ type Options struct {
 
 func (o *Options) defaults() {
 	if o.Dial == nil {
-		o.Dial = DialRTSP
+		o.Dial = dialByScheme
 	}
 	if o.RetryDelay <= 0 {
 		o.RetryDelay = time.Second
@@ -225,6 +226,10 @@ type Stream struct {
 	timeOffset time.Duration
 	lastTime   time.Duration
 	haveTime   bool
+
+	// source is the session the worker is reading. Nil when the stream
+	// is not connected. Cleared before that session is closed.
+	source Source
 }
 
 // Name returns the stream name.
@@ -341,6 +346,34 @@ func (s *Stream) Running() bool {
 	return s.running
 }
 
+// bitrater is a Source that reports its session bitrate. SRT and the
+// test fake do not implement it.
+type bitrater interface {
+	Bitrate() int64
+}
+
+// Bitrate returns the connected source's average RTP payload rate in
+// bits per second. Counted bytes are the RTP payload after the header,
+// CSRC, extension, and padding are removed, over a 60-second window.
+// The result is 0 before the first payload byte, when no time has
+// passed since that byte, when the stream is not connected, or when
+// the source does not report a bitrate. Until 60 seconds have passed
+// since the first byte of the current window, the result is those bits
+// divided by the elapsed time, and that divisor is at least one second.
+// After that it is the bytes of age 0 through 59 seconds times 8,
+// divided by 60. Bitrate may run while the session reads. A new dial
+// starts a new window, and a codec change keeps the current one.
+func (s *Stream) Bitrate() int64 {
+	s.mu.Lock()
+	src := s.source
+	s.mu.Unlock()
+	b, ok := src.(bitrater)
+	if !ok {
+		return 0
+	}
+	return b.Bitrate()
+}
+
 // start launches the worker. Caller holds s.mu.
 func (s *Stream) start() {
 	if s.running || s.hub.ctx.Err() != nil {
@@ -403,7 +436,17 @@ func (s *Stream) session(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer src.Close()
+	s.mu.Lock()
+	s.source = src
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		if s.source == src {
+			s.source = nil
+		}
+		s.mu.Unlock()
+		src.Close()
+	}()
 	// The new session's clock starts at 0; continue one frame after the
 	// last packet of the previous one.
 	if s.haveTime {

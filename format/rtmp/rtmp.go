@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -536,8 +537,6 @@ func (self *Conn) readConnect() (err error) {
 
 		}
 	}
-
-	return
 }
 
 func (self *Conn) checkConnectResult() (ok bool, errmsg string) {
@@ -786,8 +785,6 @@ func (self *Conn) ReadPacket() (pkt av.Packet, err error) {
 			return
 		}
 	}
-
-	return
 }
 
 func (self *Conn) Prepare() (err error) {
@@ -1676,12 +1673,72 @@ func (self *Conn) handshakeServer() (err error) {
 
 type closeConn struct {
 	*Conn
-	waitclose chan bool
+	once sync.Once
+	err  error
 }
 
-func (self closeConn) Close() error {
-	self.waitclose <- true
-	return nil
+func (c *closeConn) Close() error {
+	c.once.Do(func() { c.err = c.Conn.Close() })
+	return c.err
+}
+
+// acceptStream hands off one matching connection. Negotiate concurrently
+// so an idle socket cannot prevent a real client from connecting.
+func acceptStream(addr string, play bool) (*closeConn, error) {
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	var winner *Conn
+	var stopping bool
+	pending := make(map[net.Conn]struct{})
+	for {
+		var nc net.Conn
+		nc, err = l.Accept()
+		if err != nil {
+			break
+		}
+		mu.Lock()
+		if winner != nil {
+			mu.Unlock()
+			nc.Close()
+			break
+		}
+		pending[nc] = struct{}{}
+		mu.Unlock()
+		wg.Add(1)
+		go func(nc net.Conn) {
+			defer wg.Done()
+			c := NewConn(nc)
+			c.isserver = true
+			nc.SetDeadline(time.Now().Add(30 * time.Second))
+			err := c.Prepare()
+			nc.SetDeadline(time.Time{})
+			mu.Lock()
+			defer mu.Unlock()
+			delete(pending, nc)
+			if !stopping && err == nil && winner == nil && ((play && c.playing) || (!play && c.publishing)) {
+				winner = c
+				l.Close()
+				return
+			}
+			nc.Close()
+		}(nc)
+	}
+	l.Close()
+	mu.Lock()
+	stopping = true
+	for nc := range pending {
+		nc.Close()
+	}
+	mu.Unlock()
+	wg.Wait()
+	if winner == nil {
+		return nil, err
+	}
+	return &closeConn{Conn: winner}, nil
 }
 
 func Handler(h *avutil.RegisterHandler) {
@@ -1713,34 +1770,10 @@ func Handler(h *avutil.RegisterHandler) {
 		if u, err = ParseURL(uri); err != nil {
 			return
 		}
-		server := &Server{
-			Addr: u.Host,
+		c, err := acceptStream(u.Host, true)
+		if err == nil {
+			muxer = c
 		}
-
-		waitstart := make(chan error)
-		waitconn := make(chan *Conn)
-		waitclose := make(chan bool)
-
-		server.HandlePlay = func(conn *Conn) {
-			waitconn <- conn
-			<-waitclose
-		}
-
-		go func() {
-			waitstart <- server.ListenAndServe()
-		}()
-
-		select {
-		case err = <-waitstart:
-			if err != nil {
-				return
-			}
-
-		case conn := <-waitconn:
-			muxer = closeConn{Conn: conn, waitclose: waitclose}
-			return
-		}
-
 		return
 	}
 
@@ -1754,34 +1787,10 @@ func Handler(h *avutil.RegisterHandler) {
 		if u, err = ParseURL(uri); err != nil {
 			return
 		}
-		server := &Server{
-			Addr: u.Host,
+		c, err := acceptStream(u.Host, false)
+		if err == nil {
+			demuxer = c
 		}
-
-		waitstart := make(chan error)
-		waitconn := make(chan *Conn)
-		waitclose := make(chan bool)
-
-		server.HandlePublish = func(conn *Conn) {
-			waitconn <- conn
-			<-waitclose
-		}
-
-		go func() {
-			waitstart <- server.ListenAndServe()
-		}()
-
-		select {
-		case err = <-waitstart:
-			if err != nil {
-				return
-			}
-
-		case conn := <-waitconn:
-			demuxer = closeConn{Conn: conn, waitclose: waitclose}
-			return
-		}
-
 		return
 	}
 
