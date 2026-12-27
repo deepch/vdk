@@ -3,9 +3,9 @@ package rtsp
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/md5"
 	"crypto/tls"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -14,9 +14,10 @@ import (
 	"net"
 	"net/textproto"
 	"net/url"
+	"os"
+	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -46,6 +47,10 @@ const (
 )
 
 type Client struct {
+	// MP2TDecodeTime preserves PES decode time and signed composition offsets.
+	// Set before Describe. Requires one AUD-led H.264 AU per PES. See MP2T.md.
+	MP2TDecodeTime bool
+
 	DebugRtsp    bool
 	DebugRtp     bool
 	DisableAudio bool
@@ -53,36 +58,52 @@ type Client struct {
 
 	SkipErrRtpBlock bool
 
-	RtspTimeout         time.Duration
+	RtspTimeout         time.Duration // Per command (default 10s). Positive values also bound media I/O.
 	RtpTimeout          time.Duration
-	RtpKeepAliveTimeout time.Duration
-	rtpKeepaliveTimer   time.Time
+	RtpKeepAliveTimeout time.Duration // Positive values override the server Session timeout.
+
+	// UseDescribeForWildcard keeps the final DESCRIBE URL for aggregate
+	// commands when SDP specifies session-level control:*. Some DVRs omit
+	// required channel selectors from Content-Base. Set before DESCRIBE.
+	// Media controls and explicit aggregate URLs still resolve normally.
+	UseDescribeForWildcard bool
 
 	// TransportUDP asks for RTP over UDP from the start. Without it the
 	// client asks for RTP over the RTSP connection and switches to UDP
 	// when the server answers 461 Unsupported Transport.
-	TransportUDP         bool
-	udp                  *udpTransport
-	rtpKeepaliveEnterCnt int
+	TransportUDP bool
+	udp          *udpTransport
 
-	stage int
+	// SyncAV aligns RTP presentation timestamps across tracks using PLAY
+	// RTP-Info and RTCP sender reports. Set before SETUP. Serialize PLAY
+	// with packet reads. See TIMELINE.md for fallback and limitations.
+	SyncAV    bool
+	timeline  *timeline
+	ignoredFU bool // last transport message was a foreign H.264 continuation
 
-	setupIdx []int
-	setupMap []int
+	reconnect bool
+	stage     int
 
-	authHeaders func(method string) []string
+	snapshots *snapshotStore // shared with codec-change copies
+	setupURIs []string       // actual SETUP targets in packet index order
+	setupIdx  []int
+	setupMap  []int
+	channels  []channelPair // indexed by SDP stream, immutable after TCP SETUP
 
-	url  *url.URL
-	conn *connWithTimeout
-	// wmu serializes writes to conn (requests and WriteRTCP); a pointer
-	// because HandleCodecDataChange copies the Client.
-	wmu         *sync.Mutex
+	dialTimeout time.Duration
+	tlsConfig   *tls.Config
+	redirected  bool
+	url         *url.URL
+	conn        *connWithTimeout
+	// HandleCodecDataChange shares the connection and bitrate window.
+	bitrate     *bitrateWindow
 	brconn      *bufio.Reader
+	earlyBlocks [][]byte
 	requestUri  string
-	cseq        uint
+	setupBase   controlBase
 	streams     []*Stream
 	streamsintf []av.CodecData
-	session     string
+	probed      []probedPacket
 	body        io.Reader
 }
 
@@ -101,8 +122,19 @@ type Response struct {
 	Block []byte
 }
 
+// Both synchronous PLAY and the playback reader require an unambiguous CSeq.
+func (res *Response) cseq() (uint, error) {
+	values := res.Headers.Values("CSeq")
+	if len(values) != 1 {
+		return 0, fmt.Errorf("expected one CSeq, got %d", len(values))
+	}
+	seq, err := strconv.ParseUint(values[0], 10, strconv.IntSize)
+	return uint(seq), err
+}
+
 // DialTimeout connects to an rtsp:// or rtsps:// URL. For rtsps the
 // server certificate is verified; use DialTLSTimeout for other settings.
+// TCP and TLS share the timeout, which defaults to 10s for nonpositive values.
 func DialTimeout(uri string, timeout time.Duration) (self *Client, err error) {
 	return DialTLSTimeout(uri, timeout, nil)
 }
@@ -111,39 +143,40 @@ func DialTimeout(uri string, timeout time.Duration) (self *Client, err error) {
 // e.g. InsecureSkipVerify for a camera with a self-signed certificate.
 // A nil config verifies the certificate against the URL host.
 func DialTLSTimeout(uri string, timeout time.Duration, config *tls.Config) (self *Client, err error) {
+	return dialContext(context.Background(), uri, timeout, config)
+}
+
+func dialContext(ctx context.Context, uri string, timeout time.Duration, config *tls.Config) (self *Client, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var URL *url.URL
 	if URL, err = url.Parse(uri); err != nil {
 		return
 	}
 	secure := URL.Scheme == "rtsps"
 
-	if _, _, err := net.SplitHostPort(URL.Host); err != nil {
-		if secure {
-			URL.Host = URL.Host + ":322"
-		} else {
-			URL.Host = URL.Host + ":554"
-		}
+	defaultRTSPPort(URL)
+	if config != nil {
+		config = config.Clone()
 	}
 
-	dailer := net.Dialer{Timeout: timeout}
+	deadline := operationDeadline(timeout)
+	dialer := net.Dialer{Deadline: deadline}
 	var conn net.Conn
-	if conn, err = dailer.Dial("tcp", URL.Host); err != nil {
+	if conn, err = dialer.DialContext(ctx, "tcp", URL.Host); err != nil {
 		return
 	}
 	if secure {
 		if config == nil {
 			config = &tls.Config{}
-		} else {
-			config = config.Clone()
 		}
 		if config.ServerName == "" {
 			config.ServerName = URL.Hostname()
 		}
 		tc := tls.Client(conn, config)
-		if timeout > 0 {
-			tc.SetDeadline(time.Now().Add(timeout))
-		}
-		if err = tc.Handshake(); err != nil {
+		tc.SetDeadline(deadline)
+		if err = tc.HandshakeContext(ctx); err != nil {
 			conn.Close()
 			return nil, fmt.Errorf("rtsps: %w", err)
 		}
@@ -154,11 +187,19 @@ func DialTLSTimeout(uri string, timeout time.Duration, config *tls.Config) (self
 	u2 := *URL
 	u2.User = nil
 
-	connt := &connWithTimeout{Conn: conn}
+	// Only reconnect sessions supply a cancellable context. Interrupt the
+	// socket without racing Client.Close against SETUP's UDP allocation.
+	connt := &connWithTimeout{Conn: conn, ctx: ctx}
+	if ctx.Done() != nil {
+		connt.watchCancellation()
+	}
 
 	self = &Client{
+		snapshots:       new(snapshotStore),
+		dialTimeout:     timeout,
+		tlsConfig:       config,
 		conn:            connt,
-		wmu:             &sync.Mutex{},
+		bitrate:         newBitrateWindow(),
 		brconn:          bufio.NewReaderSize(connt, 256),
 		url:             URL,
 		requestUri:      u2.String(),
@@ -183,17 +224,43 @@ func (self *Client) allCodecDataReady() bool {
 	return true
 }
 
-func (self *Client) probe() (err error) {
-	for {
-		if self.allCodecDataReady() {
-			break
+// Bound input even when RTP fragments never complete a frame. Keep the
+// output in demux order and discard it if discovery fails.
+func (self *Client) probe() error {
+	deadline := time.Now().Add(10 * time.Second)
+	if self.timeline == nil && self.udp == nil && self.conn.playback.Load() == nil {
+		defer self.conn.limitReads(deadline)()
+	}
+	self.probed = nil
+	defer func() {
+		if self.stage != stageCodecDataDone {
+			self.probed = nil
 		}
-		if _, err = self.readPacket(); err != nil {
-			return
+	}()
+	var budget mediaBudget
+	remaining := 16 << 20
+	for n := 0; !self.allCodecDataReady(); n++ {
+		timeout := time.Until(deadline)
+		if n >= 4096 || timeout <= 0 {
+			return fmt.Errorf("rtsp: codec probe limit exceeded")
+		}
+		if self.RtspTimeout > 0 {
+			timeout = min(timeout, budget.remaining(self))
+			if timeout <= 0 {
+				return os.ErrDeadlineExceeded
+			}
+		}
+		_, _, size, err := self.readOne(timeout)
+		if err != nil {
+			return err
+		}
+		remaining -= size
+		if remaining < 0 {
+			return fmt.Errorf("rtsp: codec probe byte limit exceeded")
 		}
 	}
 	self.stage = stageCodecDataDone
-	return
+	return nil
 }
 
 func (self *Client) prepare(stage int) (err error) {
@@ -242,93 +309,113 @@ func (self *Client) Streams() (streams []av.CodecData, err error) {
 	return
 }
 
-func (self *Client) SendRtpKeepalive() (err error) {
-	period := self.RtpKeepAliveTimeout
-	if period <= 0 && self.udp != nil {
-		period = udpKeepAlive
-	}
-	if period > 0 {
-		if self.rtpKeepaliveTimer.IsZero() {
-			self.rtpKeepaliveTimer = time.Now()
-		} else if time.Now().Sub(self.rtpKeepaliveTimer) > period {
-			self.rtpKeepaliveTimer = time.Now()
-			if self.DebugRtsp {
-				fmt.Println("rtp: keep alive")
-			}
-			req := Request{
-				Method: "OPTIONS",
-				Uri:    self.requestUri,
-			}
-			if self.session != "" {
-				req.Header = append(req.Header, "Session: "+self.session)
-			}
-			if err = self.WriteRequest(req); err != nil {
-				return
-			}
-		}
-	}
-	return
+func (self *Client) WriteRequest(req Request) error {
+	_, err := self.writeRequest(req, operationDeadline(self.RtspTimeout))
+	return err
 }
 
-func (self *Client) WriteRequest(req Request) (err error) {
-	if self.wmu != nil {
-		self.wmu.Lock()
-		defer self.wmu.Unlock()
+func (self *Client) writeRequest(req Request, deadline time.Time) (uint, error) {
+	c := self.conn
+	if !c.wmu.lockUntil(deadline) {
+		return 0, os.ErrDeadlineExceeded
 	}
-	self.setTimeout()
-	self.cseq++
+	defer c.wmu.Unlock()
+	if c.stopping.Load() {
+		return 0, net.ErrClosed
+	}
+	return self.writeRequestLocked(req, deadline, foregroundRequest)
+}
+
+type requestKind uint8
+
+const (
+	foregroundRequest requestKind = iota
+	manualRequest
+	timerRequest
+	finalRequest
+)
+
+func (self *Client) writeRequestLocked(req Request, deadline time.Time, kind requestKind) (seq uint, err error) {
+	c := self.conn
+	c.cseq++
+	seq = c.cseq
+	p := c.playback.Load()
+	if kind == foregroundRequest && p != nil {
+		if err = p.register(seq); err != nil {
+			return
+		}
+	}
 
 	buf := &bytes.Buffer{}
 
 	fmt.Fprintf(buf, "%s %s RTSP/1.0\r\n", req.Method, req.Uri)
-	fmt.Fprintf(buf, "CSeq: %d\r\n", self.cseq)
+	fmt.Fprintf(buf, "CSeq: %d\r\n", seq)
 
-	if self.authHeaders != nil {
-		headers := self.authHeaders(req.Method)
-		for _, s := range headers {
-			io.WriteString(buf, s)
-			io.WriteString(buf, "\r\n")
+	same := self.sameOrigin(req.Uri)
+	if same {
+		if auth := c.authorization(req); auth != "" {
+			fmt.Fprintf(buf, "Authorization: %s\r\n", auth)
 		}
 	}
 	for _, s := range req.Header {
 		io.WriteString(buf, s)
 		io.WriteString(buf, "\r\n")
 	}
-	for _, s := range self.Headers {
-		io.WriteString(buf, s)
-		io.WriteString(buf, "\r\n")
+	if same {
+		for _, s := range self.Headers {
+			io.WriteString(buf, s)
+			io.WriteString(buf, "\r\n")
+		}
 	}
 	io.WriteString(buf, "\r\n")
 
 	bufout := buf.Bytes()
 
-	if self.DebugRtsp {
+	if self.DebugRtsp && !self.redirected {
 		fmt.Print("> ", string(bufout))
 	}
 
-	if _, err = self.conn.Write(bufout); err != nil {
+	if kind == finalRequest {
+		_, err = c.Conn.Write(bufout)
 		return
 	}
-
+	if kind == timerRequest {
+		return seq, c.writeOptions(bufout, deadline)
+	}
+	if _, err = c.write(bufout, deadline); err != nil && kind == foregroundRequest && p != nil {
+		p.forget(seq)
+	}
 	return
 }
 
-// setTimeout applies RtspTimeout. It writes only on a change: over UDP
-// another goroutine reads the connection.
-func (self *Client) setTimeout() {
-	if self.conn.Timeout != self.RtspTimeout {
-		self.conn.Timeout = self.RtspTimeout
+type channelPair struct{ rtp, rtcp byte }
+
+// channelStream resolves the wire ID independently of track order and parity.
+func (self *Client) channelStream(id byte) (si int, rtcp bool, ok bool) {
+	if self.channels == nil {
+		return int(id) / 2, id%2 != 0, int(id)/2 < len(self.streams)
 	}
+	for i, p := range self.channels {
+		if p == (channelPair{}) { // stream not set up
+			continue
+		}
+		switch id {
+		case p.rtp:
+			return i, false, true
+		case p.rtcp:
+			return i, true, true
+		}
+	}
+	return 0, false, false
 }
 
-func (self *Client) parseBlockHeader(h []byte) (length int, no int, valid bool) {
+func (self *Client) parseBlockHeader(h []byte) (length int, si int, valid bool) {
 	length = int(h[2])<<8 + int(h[3])
-	no = int(h[1])
-	if no/2 >= len(self.streams) {
+	si, rtcp, ok := self.channelStream(h[1])
+	if !ok {
 		return
 	}
-
-	if no%2 == 0 { // rtp
+	if !rtcp {
 		if length < 8 {
 			return
 		}
@@ -338,14 +425,13 @@ func (self *Client) parseBlockHeader(h []byte) (length int, no int, valid bool) 
 			return
 		}
 
-		stream := self.streams[no/2]
+		stream := self.streams[si]
 		if int(h[5]&0x7f) != stream.Sdp.PayloadType {
 			return
 		}
 
 		// The timestamp is not checked: a camera that resets its clock
 		// mid-session would otherwise be skipped forever.
-	} else { // rtcp
 	}
 
 	valid = true
@@ -372,105 +458,14 @@ func (self *Client) parseHeaders(b []byte) (statusCode int, headers textproto.MI
 }
 
 func (self *Client) handleResp(res *Response) (err error) {
-	if sess := res.Headers.Get("Session"); sess != "" && self.session == "" {
-		if fields := strings.Split(sess, ";"); len(fields) > 0 {
-			self.session = fields[0]
-		}
-	}
-	if res.StatusCode == 302 {
-		if err = self.handle302(res); err != nil {
-			return
-		}
+	if res.StatusCode >= 200 && res.StatusCode < 300 {
+		self.updateSession(res.Headers.Get("Session"))
 	}
 	if res.StatusCode == 401 {
 		if err = self.handle401(res); err != nil {
 			return
 		}
 	}
-	return
-}
-
-func (self *Client) handle302(res *Response) (err error) {
-	/*
-		RTSP/1.0 200 OK
-		CSeq: 302
-	*/
-	newLocation := res.Headers.Get("Location")
-	fmt.Printf("\tRedirecting stream to other location: %s\n", newLocation)
-
-	err = self.Close()
-	if err != nil {
-		return err
-	}
-
-	newConnect, err := Dial(newLocation)
-	if err != nil {
-		return err
-	}
-
-	self.requestUri = newLocation
-	self.conn = newConnect.conn
-	self.brconn = newConnect.brconn
-
-	return err
-}
-
-func (self *Client) handle401(res *Response) (err error) {
-	/*
-		RTSP/1.0 401 Unauthorized
-		CSeq: 2
-		Date: Wed, May 04 2016 10:10:51 GMT
-		WWW-Authenticate: Digest realm="LIVE555 Streaming Media", nonce="c633aaf8b83127633cbe98fac1d20d87"
-	*/
-	authval := res.Headers.Get("WWW-Authenticate")
-	hdrval := strings.SplitN(authval, " ", 2)
-	var realm, nonce string
-
-	if len(hdrval) == 2 {
-		for _, field := range strings.Split(hdrval[1], ",") {
-			field = strings.Trim(field, ", ")
-			if keyval := strings.Split(field, "="); len(keyval) == 2 {
-				key := keyval[0]
-				val := strings.Trim(keyval[1], `"`)
-				switch key {
-				case "realm":
-					realm = val
-				case "nonce":
-					nonce = val
-				}
-			}
-		}
-
-		if realm != "" {
-			var username string
-			var password string
-
-			if self.url.User == nil {
-				err = fmt.Errorf("rtsp: no username")
-				return
-			}
-			username = self.url.User.Username()
-			password, _ = self.url.User.Password()
-
-			self.authHeaders = func(method string) []string {
-				var headers []string
-				if nonce == "" {
-					headers = []string{
-						fmt.Sprintf(`Authorization: Basic %s`, base64.StdEncoding.EncodeToString([]byte(username+":"+password))),
-					}
-				} else {
-					hs1 := md5hash(username + ":" + realm + ":" + password)
-					hs2 := md5hash(method + ":" + self.requestUri)
-					response := md5hash(hs1 + ":" + nonce + ":" + hs2)
-					headers = []string{fmt.Sprintf(
-						`Authorization: Digest username="%s", realm="%s", nonce="%s", uri="%s", response="%s"`,
-						username, realm, nonce, self.requestUri, response)}
-				}
-				return headers
-			}
-		}
-	}
-
 	return
 }
 
@@ -552,8 +547,6 @@ func (self *Client) findRTSP() (block []byte, data []byte, err error) {
 			peek = _peek[0:0]
 		}
 	}
-
-	return
 }
 
 func (self *Client) readLFLF() (block []byte, data []byte, err error) {
@@ -607,8 +600,6 @@ func (self *Client) readLFLF() (block []byte, data []byte, err error) {
 
 		pos++
 	}
-
-	return
 }
 
 func (self *Client) readResp(b []byte) (res Response, err error) {
@@ -622,18 +613,15 @@ func (self *Client) readResp(b []byte) (res Response, err error) {
 			return
 		}
 	}
-	if err = self.handleResp(&res); err != nil {
-		return
-	}
 	return
 }
 
-func (self *Client) poll() (res Response, err error) {
+func (self *Client) readWire() (res Response, err error) {
 	var block []byte
 	var rtsp []byte
 	var headers []byte
 
-	self.setTimeout()
+	self.conn.Timeout = self.RtspTimeout
 	for {
 		if block, rtsp, err = self.findRTSP(); err != nil {
 			return
@@ -655,18 +643,27 @@ func (self *Client) poll() (res Response, err error) {
 		}
 		return
 	}
-
-	return
 }
 
+// ReadResponse gives a standalone response read its own command budget.
 func (self *Client) ReadResponse() (res Response, err error) {
-	for {
-		if res, err = self.poll(); err != nil {
-			return
+	deadline := operationDeadline(self.RtspTimeout)
+	if p := self.conn.playback.Load(); p != nil {
+		res, err = p.response(0, deadline)
+	} else {
+		defer self.conn.limitReads(deadline)()
+		for {
+			if !time.Now().Before(deadline) {
+				return Response{}, os.ErrDeadlineExceeded
+			}
+			res, err = self.readWire()
+			if err != nil || res.StatusCode >= 200 {
+				break
+			}
 		}
-		if res.StatusCode > 0 {
-			return
-		}
+	}
+	if err == nil && !self.conn.stopping.Load() {
+		err = self.handleResp(&res)
 	}
 	return
 }
@@ -713,35 +710,47 @@ func (self *Client) Setup(idx []int) (err error) {
 		return
 	}
 
+	// AAC has no in-band fallback. Validate only selected tracks before SETUP.
+	for _, si := range idx {
+		if err := self.streams[si].aacConfigErr; err != nil {
+			return err
+		}
+	}
 	self.setupMap = make([]int, len(self.streams))
 	for i := range self.setupMap {
 		self.setupMap[i] = -1
 	}
-	self.setupIdx = idx
+	self.setupIdx = slices.Clone(idx)
+	self.setupURIs = nil
+	uris := make([]string, len(idx))
+	self.channels = make([]channelPair, len(self.streams))
 
 	for i, si := range idx {
 		self.setupMap[si] = i
 
-		uri := ""
-		control := self.streams[si].Sdp.Control
-		if strings.HasPrefix(control, "rtsp://") {
-			uri = control
-		} else {
-			uri = self.requestUri + "/" + control
+		var uri string
+		uri, err = self.setupBase.resolve(self.streams[si].Sdp.Control)
+		if err != nil {
+			return err
 		}
-		err = self.setupStream(si, uri)
+		// The 461 transport fallback shares this track's single 401 retry.
+		deadline := operationDeadline(self.RtspTimeout)
+		retried := false
+		err = self.setupStream(si, uri, &retried, deadline)
 		if errors.Is(err, errTransportUnsupported) && i == 0 && self.udp == nil {
 			// The server wants RTP over UDP (issue RTSPtoWebRTC#195).
 			if err = self.useUDP(); err != nil {
 				return
 			}
-			err = self.setupStream(si, uri)
+			err = self.setupStream(si, uri, &retried, deadline)
 		}
 		if err != nil {
 			return
 		}
+		uris[i] = uri
 	}
 
+	self.setupURIs = uris
 	if self.stage == stageDescribeDone {
 		self.stage = stageSetupDone
 	}
@@ -755,11 +764,14 @@ func (self *Client) useUDP() error {
 		return err
 	}
 	self.udp = newUDPTransport(net.ParseIP(host))
+	if self.SyncAV {
+		self.udp.reports = make(chan udpPacket, maxUDPReports)
+	}
 	return nil
 }
 
 // setupStream sends SETUP for stream si over TCP or UDP.
-func (self *Client) setupStream(si int, uri string) (err error) {
+func (self *Client) setupStream(si int, uri string, retried *bool, deadline time.Time) (err error) {
 	if self.TransportUDP && self.udp == nil {
 		if err = self.useUDP(); err != nil {
 			return
@@ -767,6 +779,7 @@ func (self *Client) setupStream(si int, uri string) (err error) {
 	}
 	req := Request{Method: "SETUP", Uri: uri}
 	var rtp, rtcp *net.UDPConn
+	var pair channelPair
 	if self.udp != nil {
 		if rtp, rtcp, err = self.udp.listenPair(); err != nil {
 			return
@@ -774,22 +787,37 @@ func (self *Client) setupStream(si int, uri string) (err error) {
 		port := rtp.LocalAddr().(*net.UDPAddr).Port
 		req.Header = append(req.Header, fmt.Sprintf("Transport: RTP/AVP;unicast;client_port=%d-%d", port, port+1))
 	} else {
-		req.Header = append(req.Header, fmt.Sprintf("Transport: RTP/AVP/TCP;unicast;interleaved=%d-%d", si*2, si*2+1))
+		pair, err = self.freeChannelPair(si)
+		if err != nil {
+			return
+		}
+		req.Header = append(req.Header, fmt.Sprintf("Transport: RTP/AVP/TCP;unicast;interleaved=%d-%d", pair.rtp, pair.rtcp))
 	}
-	if self.session != "" {
-		req.Header = append(req.Header, "Session: "+self.session)
+	if id := self.sessionID(); id != "" && self.sameOrigin(uri) {
+		req.Header = append(req.Header, "Session: "+id)
 	}
-	if err = self.WriteRequest(req); err != nil {
-		return
+	var res Response
+	for {
+		seq, err := self.writeRequest(req, deadline)
+		if err != nil {
+			return err
+		}
+		res, err = self.waitSetup(seq, deadline)
+		if err != nil {
+			return err
+		}
+		if res.StatusCode != 401 {
+			break
+		}
+		if *retried || !self.sameOrigin(uri) || self.handle401(&res) != nil {
+			return &StatusError{Method: req.Method, StatusCode: 401}
+		}
+		*retried = true
 	}
-	res, err := self.ReadResponse()
-	if err != nil {
-		return
-	}
-	switch {
-	case res.StatusCode == 461:
+	if res.StatusCode == 461 {
 		return errTransportUnsupported
-	case res.StatusCode >= 300:
+	}
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		return fmt.Errorf("rtsp: SETUP %s: status %d", uri, res.StatusCode)
 	}
 	if self.udp != nil {
@@ -799,8 +827,111 @@ func (self *Client) setupStream(si int, uri string) (err error) {
 		}
 		serverRTP, serverRTCP := serverPorts(transport)
 		self.udp.start(si, rtp, rtcp, serverRTP, serverRTCP)
+	} else if err := self.bindChannels(si, pair, res.Headers.Get("Transport")); err != nil {
+		return err
 	}
-	return
+	// Only an accepted transport can establish or update the session.
+	if err := self.handleResp(&res); err != nil {
+		return err
+	}
+	self.recordResponse("SETUP", res)
+	return nil
+}
+
+// waitSetup defers response side effects until transport validation.
+// Some devices omit CSeq on successful SETUP. Only a matched response
+// may trigger an authentication retry or a transport switch.
+func (self *Client) waitSetup(seq uint, deadline time.Time) (Response, error) {
+	if p := self.conn.playback.Load(); p != nil {
+		return p.response(seq, deadline)
+	}
+	defer self.conn.limitReads(deadline)()
+	for {
+		if !time.Now().Before(deadline) {
+			return Response{}, fmt.Errorf("rtsp: SETUP: %w", os.ErrDeadlineExceeded)
+		}
+		res, err := self.readWire()
+		if err != nil {
+			return Response{}, fmt.Errorf("rtsp: SETUP: %w", err)
+		}
+		if len(res.Block) > 0 || (res.StatusCode >= 100 && res.StatusCode < 200) {
+			continue
+		}
+		if len(res.Headers.Values("CSeq")) == 0 {
+			if res.StatusCode == 401 || res.StatusCode == 461 {
+				return Response{}, &StatusError{Method: "SETUP", StatusCode: res.StatusCode}
+			}
+		} else {
+			got, err := res.cseq()
+			if err != nil {
+				return Response{}, fmt.Errorf("rtsp: SETUP: invalid CSeq: %w", err)
+			}
+			if got != seq {
+				continue
+			}
+		}
+		return res, nil
+	}
+}
+
+func (self *Client) freeChannelPair(si int) (channelPair, error) {
+	// An earlier SETUP may have taken this stream's preferred pair.
+	for n := range 128 {
+		id := byte((si + n) * 2)
+		_, _, rtpUsed := self.channelStream(id)
+		_, _, rtcpUsed := self.channelStream(id + 1)
+		if !rtpUsed && !rtcpUsed {
+			return channelPair{id, id + 1}, nil
+		}
+	}
+
+	return channelPair{}, fmt.Errorf("rtsp: no free interleaved channel pair")
+}
+
+// Keep the proposed pair if the server omits interleaved.
+func (self *Client) bindChannels(si int, pair channelPair, transport string) error {
+	found := false
+	for _, param := range strings.Split(transport, ";") {
+		key, value, _ := strings.Cut(param, "=")
+		if !strings.EqualFold(strings.TrimSpace(key), "interleaved") {
+			continue
+		}
+		a, b, explicit := strings.Cut(value, "-")
+		r, errR := strconv.ParseUint(strings.TrimSpace(a), 10, 8)
+		if errR != nil {
+			return fmt.Errorf("rtsp: invalid interleaved channels %q", value)
+		}
+		var c uint64
+		if explicit {
+			var err error
+			c, err = strconv.ParseUint(strings.TrimSpace(b), 10, 8)
+			if err != nil || r == c {
+				return fmt.Errorf("rtsp: invalid interleaved channels %q", value)
+			}
+		} else {
+			// RFC 2326 section 10.12 reserves the first free channel above RTP for RTCP.
+			for c = r + 1; c <= 255; c++ {
+				if _, _, used := self.channelStream(byte(c)); !used {
+					break
+				}
+			}
+			if c > 255 {
+				return fmt.Errorf("rtsp: no free RTCP channel above %d", r)
+			}
+		}
+		pair = channelPair{byte(r), byte(c)}
+		for _, id := range []byte{pair.rtp, pair.rtcp} {
+			if _, _, used := self.channelStream(id); used {
+				return fmt.Errorf("rtsp: interleaved channel %d already in use", id)
+			}
+		}
+		if found {
+			return fmt.Errorf("rtsp: duplicate interleaved parameter")
+		}
+		found = true
+	}
+	self.channels[si] = pair
+	return nil
 }
 
 func md5hash(s string) string {
@@ -808,82 +939,141 @@ func md5hash(s string) string {
 	return hex.EncodeToString(h[:])
 }
 
-func (self *Client) Describe() (streams []sdp.Media, err error) {
-	var res Response
+type controlBase struct {
+	uri      url.URL
+	fallback bool
+}
 
-	for i := 0; i < 2; i++ {
-		req := Request{
-			Method: "DESCRIBE",
-			Uri:    self.requestUri,
-			Header: []string{"Accept: application/sdp"},
+// setupBaseURL resolves DESCRIBE metadata without changing the request URI.
+func setupBaseURL(request string, headers textproto.MIMEHeader) (controlBase, error) {
+	base, err := url.Parse(request)
+	if err != nil {
+		return controlBase{}, err
+	}
+	for _, key := range []string{"Content-Base", "Content-Location"} {
+		value := headers.Get(key)
+		if value == "" {
+			continue
 		}
-		if err = self.WriteRequest(req); err != nil {
-			return
+		ref, err := url.Parse(value)
+		if err != nil || (key == "Content-Base" && !ref.IsAbs()) {
+			continue
 		}
-		if res, err = self.ReadResponse(); err != nil {
-			return
-		}
-		if res.StatusCode == 200 {
-			break
+		u := base.ResolveReference(ref)
+		if u.Host != "" && (u.Scheme == "rtsp" || u.Scheme == "rtsps") {
+			u.User = nil
+			return controlBase{uri: *u}, nil
 		}
 	}
-	if res.ContentLength == 0 {
-		err = fmt.Errorf("rtsp: Describe failed, StatusCode=%d", res.StatusCode)
+	base.User = nil
+	return controlBase{uri: *base, fallback: true}, nil
+}
+
+func (b controlBase) resolve(control string) (string, error) {
+	if control == "*" {
+		control = ""
+	}
+	ref, err := url.Parse(control)
+	if err != nil {
+		return "", fmt.Errorf("rtsp: invalid control URI: %w", err)
+	}
+	base := b.uri
+	// Historically a track under /live is requested as /live/track.
+	if b.fallback && ref.Path != "" && !strings.HasSuffix(base.EscapedPath(), "/") {
+		if base.RawPath != "" {
+			base.RawPath += "/"
+		}
+		base.Path += "/"
+	}
+	if !ref.IsAbs() {
+		ref = base.ResolveReference(ref)
+	}
+	if ref.Hostname() == "" || (ref.Scheme != "rtsp" && ref.Scheme != "rtsps") {
+		return "", errors.New("rtsp: invalid control URI scheme or host")
+	}
+	ref.User = nil
+	return ref.String(), nil
+}
+
+func (self *Client) Describe() (streams []sdp.Media, err error) {
+	res, err := self.handshake(Request{Method: "DESCRIBE", Header: []string{"Accept: application/sdp"}})
+	if err != nil {
+		return nil, err
+	}
+	base, err := setupBaseURL(self.requestUri, res.Headers)
+	if err != nil {
 		return
 	}
-
 	body := string(res.Body)
 
 	if self.DebugRtsp {
 		fmt.Println("<", body)
 	}
 
-	_, medias := sdp.Parse(body)
+	_, medias, control, ticks := sdp.ParseWithDurations(body)
+	aggregate := self.requestUri
+	if control != "" && !(control == "*" && self.UseDescribeForWildcard) {
+		// Only media controls use the legacy directory fallback.
+		aggregate, err = (controlBase{uri: base.uri}).resolve(control)
+		if err != nil {
+			return nil, err
+		}
+	}
+	self.setupBase = base
+	self.conn.sessionMu.Lock()
+	self.conn.aggregateURI = aggregate
+	self.conn.sessionMu.Unlock()
 
 	self.streams = []*Stream{}
-	for _, media := range medias {
+	for i, media := range medias {
 		stream := &Stream{Sdp: media, client: self, ssrc: new(atomic.Uint64)}
 		if err = stream.makeCodecData(); err != nil && DebugRtsp {
 			fmt.Println("rtsp: makeCodecData error", err)
+		}
+		if media.Type == av.AAC && err == nil {
+			stream.aacDuration, stream.aacStep = aacTiming(media, ticks[i])
+		}
+		if media.Type == av.AAC && err != nil {
+			stream.aacConfigErr = err
+			stream.CodecData = nil
 		}
 		stream.unsupported = errors.Is(err, errUnsupportedCodec)
 		err = nil
 		self.streams = append(self.streams, stream)
 		streams = append(streams, media)
 	}
+	self.setupURIs = nil
 	self.stage = stageDescribeDone
+	self.recordResponse("DESCRIBE", res)
 	return
 }
 
-func (self *Client) Options() (err error) {
-	req := Request{
-		Method: "OPTIONS",
-		Uri:    self.requestUri,
+func (self *Client) Options() error {
+	res, err := self.handshake(Request{Method: "OPTIONS"})
+	if err != nil {
+		return err
 	}
-	if self.session != "" {
-		req.Header = append(req.Header, "Session: "+self.session)
+	self.recordResponse("OPTIONS", res)
+	if self.stage < stageOptionsDone {
+		self.stage = stageOptionsDone
 	}
-	if err = self.WriteRequest(req); err != nil {
-		return
-	}
-	if _, err = self.ReadResponse(); err != nil {
-		return
-	}
-	self.stage = stageOptionsDone
-	return
+	return nil
 }
 
 func (self *Client) HandleCodecDataChange() (_newcli *Client, err error) {
 	newcli := &Client{}
 	*newcli = *self
-
 	newcli.streams = []*Stream{}
-	for _, stream := range self.streams {
+	for i, stream := range self.streams {
 		newstream := &Stream{}
 		*newstream = *stream
 		newstream.client = newcli
 
-		if newstream.isCodecDataChange() {
+		if cd := self.pendingH264(i); cd != nil {
+			newstream.CodecData = *cd
+			newstream.spsChanged = !bytes.Equal(newstream.sps, cd.SPS())
+			newstream.ppsChanged = !bytes.Equal(newstream.pps, cd.PPS())
+		} else if newstream.isCodecDataChange() {
 			if err = newstream.makeCodecData(); err != nil {
 				return
 			}
@@ -902,10 +1092,10 @@ func (self *Stream) clearCodecDataChange() {
 }
 
 func (self *Stream) isCodecDataChange() bool {
-	if self.spsChanged && self.ppsChanged {
-		return true
+	if self.Sdp.Type == av.H264 && !self.Sdp.MP2T && self.CodecData != nil {
+		return false
 	}
-	return false
+	return self.spsChanged && self.ppsChanged
 }
 
 func (self *Stream) timeScale() int {
@@ -918,7 +1108,7 @@ func (self *Stream) timeScale() int {
 }
 
 func (self *Stream) makeCodecData() (err error) {
-	if self.Sdp.MP2T && self.mp2t == nil {
+	if self.Sdp.MP2T && self.mp2t == nil && self.pes == nil {
 		// The SPS and PPS come in band.
 		self.useMP2T()
 		return
@@ -943,7 +1133,15 @@ func (self *Stream) makeCodecData() (err error) {
 				}
 			}
 
-			if len(self.sps) > 0 && len(self.pps) > 0 {
+			if !self.Sdp.MP2T {
+				cd := self.h264Pair()
+				if cd == nil {
+					return fmt.Errorf("rtsp: missing or invalid h264 sps/pps")
+				}
+				self.CodecData = *cd
+				return nil
+			}
+			if len(self.sps) >= 4 && len(self.pps) > 0 {
 				if self.CodecData, err = h264parser.NewCodecDataFromSPSAndPPS(self.sps, self.pps); err != nil {
 					err = fmt.Errorf("rtsp: h264 sps/pps invalid: %s", err)
 					return
@@ -993,34 +1191,46 @@ func (self *Stream) makeCodecData() (err error) {
 	return
 }
 
-func (self *Stream) handleBuggyAnnexbH264Packet(timestamp uint32, packet []byte) (isBuggy bool, err error) {
-	if len(packet) >= 4 && packet[0] == 0 && packet[1] == 0 && packet[2] == 0 && packet[3] == 1 {
-		isBuggy = true
-		if nalus, typ := h264parser.SplitNALUs(packet); typ != h264parser.NALU_RAW {
-			for _, nalu := range nalus {
-				if len(nalu) > 0 {
-					if err = self.handleH264Payload(timestamp, nalu); err != nil {
-						return
-					}
-				}
+// Some cameras send Annex B inside RTP. Split explicitly since SplitNALUs
+// tries AVCC first and can mistake a start code and NAL header for a length.
+func (self *Stream) handleH264AnnexB(timestamp uint32, data []byte) error {
+	for len(data) > 0 {
+		nalu, rest, found := bytes.Cut(data, h264parser.StartCodeBytes)
+		if found {
+			// A four-byte start code has one extra zero before 00 00 01.
+			nalu = bytes.TrimSuffix(nalu, []byte{0})
+		}
+		if len(nalu) > 0 {
+			if err := self.handleH264Payload(timestamp, nalu); err != nil {
+				return err
 			}
 		}
+		data = rest
 	}
-	return
+	return nil
 }
 
 func (self *Stream) handleH264Payload(timestamp uint32, packet []byte) (err error) {
-	if len(packet) < 2 {
-		err = fmt.Errorf("rtp: h264 packet too short")
-		return
+	if len(packet) == 0 {
+		return fmt.Errorf("rtp: h264 packet too short")
 	}
-
-	var isBuggy bool
-	if isBuggy, err = self.handleBuggyAnnexbH264Packet(timestamp, packet); isBuggy {
-		return
-	}
-
 	naluType := packet[0] & 0x1f
+	switch naluType {
+	case 0:
+		if data, ok := bytes.CutPrefix(packet, h264parser.StartCodeBytes); ok {
+			return self.handleH264AnnexB(timestamp, data)
+		}
+		if data, ok := bytes.CutPrefix(packet, []byte{0, 0, 0, 1}); ok {
+			return self.handleH264AnnexB(timestamp, data)
+		}
+		return nil
+	case 30, 31:
+		// Ignore unspecified units without skipping RTP marker processing.
+		return nil
+	}
+	if len(packet) < 2 {
+		return fmt.Errorf("rtp: h264 packet too short")
+	}
 
 	/*
 		Table 7-1 – NAL unit type codes
@@ -1040,41 +1250,37 @@ func (self *Stream) handleH264Payload(timestamp uint32, packet []byte) (err erro
 	*/
 	switch {
 	case naluType >= 1 && naluType <= 5:
+		// Keep parsing the tail for codec errors, but never queue its slices.
+		if self.auDamaged {
+			return nil
+		}
 		// One slice of the current picture; handleRtpPacket emits the
 		// whole access unit. The block buffer is reused, so copy.
+		if len(self.au) == 0 {
+			self.auCodec = self.h264PictureCodec()
+		}
 		if naluType == 5 {
 			self.auKey = true
 		}
 		self.au = append(self.au, append([]byte(nil), packet...))
 
-	case naluType == 7: // sps
-		if self.client != nil && self.client.DebugRtp {
-			fmt.Println("rtsp: got sps")
+	case naluType == 7 || naluType == 8:
+		dst, changed := &self.sps, &self.spsChanged
+		if naluType == 8 {
+			dst, changed = &self.pps, &self.ppsChanged
 		}
-		if len(self.sps) == 0 {
-			self.sps = packet
-			self.makeCodecData()
-		} else if bytes.Compare(self.sps, packet) != 0 {
-			self.spsChanged = true
-			self.sps = packet
-			if self.client != nil && self.client.DebugRtp {
-				fmt.Println("rtsp: sps changed")
+		if bytes.Equal(*dst, packet) {
+			return nil
+		}
+		*dst = bytes.Clone(packet)
+		if self.CodecData == nil {
+			if self.Sdp.MP2T {
+				self.makeCodecData()
+			} else if cd := self.h264Pair(); cd != nil {
+				self.CodecData = *cd
 			}
-		}
-
-	case naluType == 8: // pps
-		if self.client != nil && self.client.DebugRtp {
-			fmt.Println("rtsp: got pps")
-		}
-		if len(self.pps) == 0 {
-			self.pps = packet
-			self.makeCodecData()
-		} else if bytes.Compare(self.pps, packet) != 0 {
-			self.ppsChanged = true
-			self.pps = packet
-			if self.client != nil && self.client.DebugRtp {
-				fmt.Println("rtsp: pps changed")
-			}
+		} else {
+			*changed = true
 		}
 
 	case naluType == 28: // FU-A
@@ -1168,10 +1374,13 @@ func (self *Stream) handleH264Payload(timestamp uint32, packet []byte) (err erro
 			containing two single-time aggregation units
 		*/
 		packet = packet[1:]
-		for len(packet) >= 2 {
+		for len(packet) > 0 {
+			if len(packet) < 2 {
+				return fmt.Errorf("rtp: truncated H264 STAP-A length")
+			}
 			size := int(packet[0])<<8 | int(packet[1])
 			if size+2 > len(packet) {
-				break
+				return fmt.Errorf("rtp: truncated H264 STAP-A NAL unit")
 			}
 			if err = self.handleH264Payload(timestamp, packet[2:size+2]); err != nil {
 				return
@@ -1194,7 +1403,54 @@ func (self *Stream) handleH264Payload(timestamp uint32, packet []byte) (err erro
 	return
 }
 
+// rtpPayload bounds the media bytes once for both bitrate and depacketization.
+// The extension length counts 32-bit words after its four-byte header.
+func rtpPayload(packet []byte) ([]byte, error) {
+	if len(packet) < 12 {
+		return nil, fmt.Errorf("rtp: packet too short")
+	}
+	start, end := 12+4*int(packet[0]&0x0f), len(packet)
+	if start > end {
+		return nil, fmt.Errorf("rtp: truncated CSRC list")
+	}
+	if packet[0]&0x10 != 0 {
+		if end-start < 4 {
+			return nil, fmt.Errorf("rtp: truncated extension header")
+		}
+		words := binary.BigEndian.Uint16(packet[start+2:])
+		start += 4 + 4*int(words)
+		if start > end {
+			return nil, fmt.Errorf("rtp: truncated extension data")
+		}
+	}
+	if packet[0]&0x20 != 0 {
+		if start == end {
+			return nil, fmt.Errorf("rtp: missing padding")
+		}
+		n := int(packet[end-1])
+		if n == 0 || n > end-start {
+			return nil, fmt.Errorf("rtp: invalid padding length %d", n)
+		}
+		end -= n
+	}
+	return packet[start:end:end], nil
+}
+
 func (self *Stream) handleRtpPacket(packet []byte) (err error) {
+	// A timestamp identifies a picture only within one RTP source. Pending
+	// state, not a nonzero SSRC, tells us whether there is an owner.
+	if self.Sdp.Type == av.H264 && !self.Sdp.MP2T && len(packet) >= 12 &&
+		(len(self.au) != 0 || self.fuStarted || self.auDamaged || self.spsChanged || self.ppsChanged || (self.haveAUSource && self.CodecData == nil)) &&
+		binary.BigEndian.Uint32(packet[8:]) != self.auSSRC {
+		if !self.validRTP(packet) {
+			return nil
+		}
+		return self.handleNewSource(packet)
+	}
+	return self.depacketizeRTP(packet)
+}
+
+func (self *Stream) depacketizeRTP(packet []byte) (err error) {
 	if self.isCodecDataChange() {
 		err = ErrCodecDataChange
 		return
@@ -1209,66 +1465,29 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 		fmt.Print(hex.Dump(packet[:dumpsize]))
 	}
 
-	/*
-		0                   1                   2                   3
-		0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-		+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-		|V=2|P|X|  CC   |M|     PT      |       sequence number         |
-		+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-		|                           timestamp                           |
-		+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-		|           synchronization source (SSRC) identifier            |
-		+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+
-		|            contributing source (CSRC) identifiers             |
-		|                             ....                              |
-		+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-	*/
-	if len(packet) < 8 {
-		err = fmt.Errorf("rtp: packet too short")
-		return
+	payload, err := rtpPayload(packet)
+	if err != nil {
+		self.aacPartial = aacFragmentState{}
+		self.fuStarted = false
+		self.fuBuffer = nil
+		return err
 	}
-
 	timestamp := binary.BigEndian.Uint32(packet[4:8])
-	if self.ssrc != nil && len(packet) >= 12 {
-		self.ssrc.Store(1<<32 | uint64(binary.BigEndian.Uint32(packet[8:12])))
+	if self.ssrc != nil {
+		defer func() {
+			if err == nil {
+				self.ssrc.Store(1<<32 | uint64(binary.BigEndian.Uint32(packet[8:12])))
+			}
+		}()
 	}
-
-	/*
-		Test offset
-	*/
-	Padding := (packet[0]>>5)&1 == 1
-	Extension := (packet[0]>>4)&1 == 1
-	CSRCCnt := int(packet[0] & 0x0f)
-
-	RTPHeaderSize := 12
-
-	payloadOffset := RTPHeaderSize
-	end := len(packet)
-	if end-payloadOffset >= 4*CSRCCnt {
-		payloadOffset += 4 * CSRCCnt
+	// Padding-only RTP carries no media. Without padding, preserve codec
+	// validation of empty input (for example, missing AAC AU headers).
+	// Timed MP2T still tracks sequence and SSRC on padding-only packets.
+	if len(payload) == 0 && packet[0]&0x20 != 0 && self.pes == nil {
+		return nil
 	}
-
-	if Extension && end-payloadOffset >= 4 {
-		extLen := 4 * int(binary.BigEndian.Uint16(packet[payloadOffset+2:]))
-		payloadOffset += 4
-		if end-payloadOffset >= extLen {
-			payloadOffset += extLen
-		}
-	}
-
-	if Padding && end-payloadOffset > 0 {
-		paddingLen := int(packet[end-1])
-		if end-payloadOffset >= paddingLen {
-			end -= paddingLen
-		}
-	}
-
-	if payloadOffset > len(packet) {
-		err = fmt.Errorf("rtp: packet too short")
-		return
-	}
-
-	payload := packet[payloadOffset:]
+	// Count valid RTP payload even if the codec rejects it.
+	self.client.countPayload(len(payload))
 
 	/*
 		PT 	Encoding Name 	Audio/Video (A/V) 	Clock Rate (Hz) 	Channels 	Reference
@@ -1314,8 +1533,11 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 	*/
 	//payloadType := packet[1]&0x7f
 
+	if self.pes != nil {
+		return self.handleTimedMP2T(binary.BigEndian.Uint16(packet[2:]), binary.BigEndian.Uint32(packet[8:]), payload)
+	}
 	if self.mp2t != nil {
-		return self.handleMP2TPayload(payload[:end-payloadOffset])
+		return self.handleMP2TPayload(payload)
 	}
 
 	switch self.Sdp.Type {
@@ -1324,6 +1546,7 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 		// complete even if its marker packet was lost.
 		if timestamp != self.auTS {
 			self.flushAU()
+			self.auDamaged = false
 			// A fragment whose end packet was lost cannot continue
 			// into another picture.
 			self.fuStarted = false
@@ -1333,7 +1556,32 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 		if self.Sdp.Type == av.H265 {
 			err = self.handleH265Payload(payload)
 		} else {
+			seq := binary.BigEndian.Uint16(packet[2:4])
+			self.haveAUSource = true
+			self.auSSRC = binary.BigEndian.Uint32(packet[8:12])
+			// Only consecutive FU-A packets from one source can form a NAL.
+			if self.fuStarted && (seq != self.fuNextSeq ||
+				len(payload) < 2 || payload[0]&0x1f != 28) {
+				self.fuStarted = false
+				self.fuBuffer = nil
+			}
+			cd, sps, pps, sc, pc := self.CodecData, self.sps, self.pps, self.spsChanged, self.ppsChanged
 			err = self.handleH264Payload(timestamp, payload)
+			if err != nil {
+				self.CodecData, self.sps, self.pps, self.spsChanged, self.ppsChanged = cd, sps, pps, sc, pc
+				self.auCodec = nil
+				// A later NAL can fail after earlier slices have been appended.
+				// Discard the whole picture, leaving completed frames in out.
+				self.auDamaged = true
+				self.au = nil
+				self.auKey = false
+				self.fuStarted = false
+				self.fuBuffer = nil
+				return err
+			}
+			if self.fuStarted {
+				self.fuNextSeq = seq + 1
+			}
 		}
 		if err != nil {
 			return
@@ -1343,79 +1591,166 @@ func (self *Stream) handleRtpPacket(packet []byte) (err error) {
 		}
 
 	case av.AAC:
-		if len(payload) < 4 {
-			err = fmt.Errorf("rtp: aac packet too short")
-			return
-		}
-		payload = payload[4:] // TODO: remove this hack
-		self.out = append(self.out, frame{data: append([]byte(nil), payload...), ts: timestamp})
+		seq := binary.BigEndian.Uint16(packet[2:4])
+		ssrc := binary.BigEndian.Uint32(packet[8:12])
+		return self.handleAACPayload(timestamp, seq, ssrc, packet[1]&0x80 != 0, payload, self.audioDuration(packet[1]&127, payload))
 
 	default:
-		self.out = append(self.out, frame{data: append([]byte(nil), payload...), ts: timestamp})
+		if len(payload) != 0 {
+			self.out = append(self.out, frame{data: append([]byte(nil), payload...), ts: timestamp, duration: self.audioDuration(packet[1]&127, payload)})
+		}
 	}
 
 	return
 }
 
 func (self *Client) Play() (err error) {
+	deadline := operationDeadline(self.RtspTimeout)
+	self.conn.sessionMu.Lock()
+	id, uri := self.sessionTargetLocked()
+	self.conn.sessionMu.Unlock()
 	req := Request{
 		Method: "PLAY",
-		Uri:    self.requestUri,
+		Uri:    uri,
 	}
 	req.Header = append(req.Header, "Range: npt=0.000-")
-	req.Header = append(req.Header, "Session: "+self.session)
-	if err = self.WriteRequest(req); err != nil {
-		return
+	req.Header = append(req.Header, "Session: "+id)
+	// A repeated PLAY uses the existing response router. Only initial
+	// attempts can leave rejected datagrams to discard on a retry.
+	initial := self.conn.playback.Load() == nil
+	if initial && self.udp != nil && self.udp.retryPlay {
+		if err := self.udp.discardBeforePlay(deadline); err != nil {
+			return fmt.Errorf("rtsp: PLAY: %w", err)
+		}
 	}
-	if self.udp != nil {
-		// Media comes over UDP; the RTSP answers are read aside.
-		go self.drainRTSP()
+	var accepted Response
+	var oldMedia, oldReports int
+	for attempt := 0; ; attempt++ {
+		// Keep datagrams sent in response to this PLAY, even before its reply.
+		if self.timeline != nil && self.udp != nil {
+			oldMedia, oldReports = len(self.udp.packets), len(self.udp.reports)
+		}
+		seq, err := self.writeRequest(req, deadline)
+		if err != nil {
+			return err
+		}
+		res, err := self.waitPlay(seq, deadline)
+		if err == nil && res.StatusCode >= 200 && res.StatusCode < 300 {
+			accepted = res
+			if err = self.acceptPlay(&res); err != nil {
+				return err
+			}
+			break
+		}
+		if initial && self.udp != nil {
+			self.udp.retryPlay = true
+		}
+		if err != nil {
+			return err
+		}
+		if res.StatusCode != 401 || attempt != 0 || !self.sameOrigin(req.Uri) || self.handle401(&res) != nil {
+			return &StatusError{Method: req.Method, StatusCode: res.StatusCode}
+		}
+		if initial && self.udp != nil {
+			if err := self.udp.discardBeforePlay(deadline); err != nil {
+				return fmt.Errorf("rtsp: PLAY: %w", err)
+			}
+		}
+	}
+	if !initial {
+		if self.timeline != nil {
+			self.earlyBlocks = nil
+			for range oldMedia {
+				<-self.udp.packets
+			}
+			for range oldReports {
+				<-self.udp.reports
+			}
+		}
+		self.recordResponse("PLAY", accepted)
+		return nil
+	}
+	c := self.conn
+	c.sessionMu.Lock()
+	if c.stopping.Load() {
+		c.sessionMu.Unlock()
+		return net.ErrClosed
+	}
+	c.sessionFrozen = true
+	c.sessionMu.Unlock()
+	if err := self.startKeepalive(); err != nil {
+		return err
 	}
 	if self.allCodecDataReady() {
 		self.stage = stageCodecDataDone
 	} else {
 		self.stage = stageWaitCodecData
 	}
+	self.recordResponse("PLAY", accepted)
 	return
 }
 
-func (self *Client) Teardown() (err error) {
-	req := Request{
-		Method: "TEARDOWN",
-		Uri:    self.requestUri,
+// waitPlay keeps RTP and RTCP in wire order for normal routing after PLAY.
+// UDP readers already queue datagrams from SETUP onwards.
+func (self *Client) waitPlay(seq uint, deadline time.Time) (Response, error) {
+	if p := self.conn.playback.Load(); p != nil {
+		return p.waitResponse(seq, deadline, self.timeline != nil)
 	}
-	req.Header = append(req.Header, "Session: "+self.session)
-	if err = self.WriteRequest(req); err != nil {
-		return
+	const maxEarlyBlocks = 1024
+	var early [][]byte
+	// Provisional responses and early media must not renew the timeout.
+	defer self.conn.limitReads(deadline)()
+	for {
+		if !time.Now().Before(deadline) {
+			return Response{}, fmt.Errorf("rtsp: PLAY: %w", os.ErrDeadlineExceeded)
+		}
+		res, err := self.readWire()
+		if err != nil {
+			return Response{}, fmt.Errorf("rtsp: PLAY: %w", err)
+		}
+		if len(res.Block) > 0 {
+			if self.udp == nil {
+				if len(early)+len(self.earlyBlocks) >= maxEarlyBlocks {
+					return Response{}, fmt.Errorf("rtsp: PLAY: too many early interleaved blocks")
+				}
+				early = append(early, res.Block)
+			}
+			continue
+		}
+		got, err := res.cseq()
+		if err != nil {
+			return Response{}, fmt.Errorf("rtsp: PLAY: invalid CSeq: %w", err)
+		}
+		if got != seq || (res.StatusCode >= 100 && res.StatusCode < 200) {
+			continue
+		}
+		if res.StatusCode >= 200 && res.StatusCode < 300 {
+			if self.timeline != nil {
+				self.earlyBlocks = nil
+			} else {
+				self.earlyBlocks = append(self.earlyBlocks, early...)
+			}
+		}
+		return res, nil
 	}
-	return
-}
-
-func (self *Client) Close() (err error) {
-	err = self.conn.Conn.Close()
-	if self.udp != nil {
-		self.udp.close()
-	}
-	return
 }
 
 func (self *Client) handleBlock(block []byte) (pkt av.Packet, ok bool, err error) {
-	_, blockno, _ := self.parseBlockHeader(block)
-	if blockno%2 != 0 {
+	i, rtcp, known := self.channelStream(block[1])
+	if !known {
+		return pkt, false, fmt.Errorf("rtsp: unknown interleaved channel %d", block[1])
+	}
+	if rtcp {
+		if self.timeline != nil {
+			self.timeline.reports(i, block[4:])
+		}
 		if self.DebugRtp {
 			fmt.Println("rtsp: rtcp block len", len(block)-4)
 		}
 		return
 	}
 
-	i := blockno / 2
-	if i >= len(self.streams) {
-		err = fmt.Errorf("rtsp: block no=%d invalid", blockno)
-		return
-	}
-	stream := self.streams[i]
-
-	herr := stream.handleRtpPacket(block[4:])
+	herr := self.media(i, block[4:])
 	if herr != nil {
 		if !self.SkipErrRtpBlock {
 			err = herr
@@ -1423,14 +1758,18 @@ func (self *Client) handleBlock(block []byte) (pkt av.Packet, ok bool, err error
 		}
 	}
 
-	pkt, ok = self.popPacket(i)
-	return
+	return self.nextPacket(i)
+}
+
+// Keep the clock and codec attached to the picture until all tracks are ready.
+type probedPacket struct {
+	packet av.Packet
+	stream int
+	stamp  frameTime
+	codec  *h264parser.CodecData
 }
 
 // popPacket returns the oldest ready frame of stream i.
-//
-// TODO: sync AV by RTCP SR NTP timestamps (RFC 3550); each stream's Time
-// starts at its own first packet.
 func (self *Client) popPacket(i int) (pkt av.Packet, ok bool) {
 	stream := self.streams[i]
 	if len(stream.out) == 0 {
@@ -1443,7 +1782,23 @@ func (self *Client) popPacket(i int) (pkt av.Packet, ok bool) {
 		Data:       f.data,
 		IsKeyFrame: f.key,
 		Idx:        int8(self.setupMap[i]),
-		Time:       stream.time(f.ts),
+		Duration:   f.duration,
+	}
+	var ft frameTime
+	if self.timeline != nil {
+		if s := self.timeline.tracks[i].current; s != nil {
+			ft = frameTime{s, s.at(f.ts)}
+		}
+	}
+	if f.pes != nil {
+		pkt.Time, pkt.CompositionTime = stream.pes.clock.times(*f.pes)
+	} else if ft.source == nil {
+		pkt.Time = stream.time(f.ts)
+	} else if self.stage != stageWaitCodecData {
+		pkt.Time = ft.stamp(self.timeline)
+	}
+	if self.stage == stageWaitCodecData {
+		self.probed = append(self.probed, probedPacket{packet: pkt, stream: i, stamp: ft, codec: f.codec})
 	}
 	if self.DebugRtp {
 		fmt.Println("rtp: pktout", pkt.Idx, pkt.Time, len(pkt.Data))
@@ -1451,60 +1806,96 @@ func (self *Client) popPacket(i int) (pkt av.Packet, ok bool) {
 	return pkt, true
 }
 
-func (self *Client) readPacket() (pkt av.Packet, err error) {
-	if err = self.SendRtpKeepalive(); err != nil {
+func (self *Client) readPacket() (av.Packet, error) {
+	if len(self.probed) > 0 {
+		p := self.probed[0]
+		if self.pendingH264(p.stream) != nil {
+			return av.Packet{}, ErrCodecDataChange
+		}
+		self.probed[0] = probedPacket{}
+		self.probed = self.probed[1:]
+		if p.stamp.source != nil {
+			p.packet.Time = p.stamp.stamp(self.timeline)
+		}
+		return p.packet, nil
+	}
+	var budget mediaBudget
+	for {
+		timeout := self.RtspTimeout
+		if timeout > 0 {
+			timeout = budget.remaining(self)
+			if timeout <= 0 {
+				return av.Packet{}, os.ErrDeadlineExceeded
+			}
+		}
+		pkt, ok, _, err := self.readOne(timeout)
+		if ok || err != nil {
+			return pkt, err
+		}
+	}
+}
+
+// readOne drains a pending frame or consumes one transport message.
+// Return the input size so probing also accounts for incomplete frames.
+func (self *Client) readOne(timeout time.Duration) (pkt av.Packet, ok bool, size int, err error) {
+	limited := self.timeline != nil || self.ignoredFU
+	self.ignoredFU = false
+	if self.reconnect && self.conn.ctx.Err() != nil {
+		return pkt, false, 0, self.conn.ctx.Err()
+	}
+	// A timestamp change and marker can complete two frames at once.
+	for i := range self.streams {
+		if pkt, ok, err = self.nextPacket(i); ok || err != nil {
+			return
+		}
+	}
+	if self.udp != nil {
+		var p udpPacket
+		if p, err = self.udp.next(timeout); err != nil {
+			return
+		}
+		size = len(p.data)
+		stream := self.streams[p.stream]
+		if !stream.validRTP(p.data) {
+			return
+		}
+		if self.timeline != nil {
+			for n := len(self.udp.reports); n > 0; n-- {
+				report := <-self.udp.reports
+				self.timeline.reports(report.stream, report.data)
+			}
+		}
+		if herr := self.media(p.stream, p.data); herr != nil && !self.SkipErrRtpBlock {
+			err = herr
+			return
+		}
+		pkt, ok, err = self.nextPacket(p.stream)
 		return
 	}
-
-	for {
-		// One RTP packet can complete two frames: the previous picture
-		// (timestamp change) and its own (marker).
-		for i := range self.streams {
-			var ok bool
-			if pkt, ok = self.popPacket(i); ok {
-				return
-			}
-		}
-
-		if self.udp != nil {
-			var p udpPacket
-			if p, err = self.udp.next(self.RtspTimeout); err != nil {
-				return
-			}
-			stream := self.streams[p.stream]
-			if !stream.validRTP(p.data) {
-				continue
-			}
-			if herr := stream.handleRtpPacket(p.data); herr != nil && !self.SkipErrRtpBlock {
-				err = herr
-				return
-			}
-			var ok bool
-			if pkt, ok = self.popPacket(p.stream); ok {
-				return
-			}
-			continue
-		}
-
-		var res Response
-		for {
-			if res, err = self.poll(); err != nil {
-				return
-			}
-			if len(res.Block) > 0 {
-				break
-			}
-		}
-
-		var ok bool
-		if pkt, ok, err = self.handleBlock(res.Block); err != nil {
+	var res Response
+	if len(self.earlyBlocks) > 0 {
+		res.Block = self.earlyBlocks[0]
+		self.earlyBlocks[0] = nil
+		self.earlyBlocks = self.earlyBlocks[1:]
+	} else if p := self.conn.playback.Load(); p != nil {
+		if res.Block, err = p.block(timeout); err != nil {
 			return
 		}
-		if ok {
+	} else {
+		if limited && timeout > 0 {
+			previous := self.conn.readLimit
+			deadline := time.Now().Add(timeout)
+			if previous.IsZero() || deadline.Before(previous) {
+				defer func() { self.conn.readLimit = previous }()
+				defer self.conn.limitReads(deadline)()
+			}
+		}
+		if res, err = self.readWire(); err != nil || len(res.Block) == 0 {
 			return
 		}
 	}
-
+	size = len(res.Block)
+	pkt, ok, err = self.handleBlock(res.Block)
 	return
 }
 

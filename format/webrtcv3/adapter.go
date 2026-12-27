@@ -106,6 +106,14 @@ func (element *Muxer) WriteHeader(streams []av.CodecData, sdp64 string) (string,
 	if err != nil {
 		return "", err
 	}
+	element.mu.Lock()
+	if element.stop || element.pc != nil {
+		element.mu.Unlock()
+		peerConnection.Close()
+		return "", ErrorClientOffline
+	}
+	element.pc = peerConnection
+	element.mu.Unlock()
 	defer func() {
 		if !WriteHeaderSuccess {
 			err = element.Close()
@@ -199,8 +207,8 @@ func (element *Muxer) WriteHeader(streams []av.CodecData, sdp64 string) (string,
 	if err = peerConnection.SetLocalDescription(answer); err != nil {
 		return "", err
 	}
-	element.pc = peerConnection
 	waitT := time.NewTimer(time.Second * 10)
+	defer waitT.Stop()
 	select {
 	case <-waitT.C:
 		return "", errors.New("gatherCompletePromise wait")
@@ -273,10 +281,15 @@ func (element *Muxer) WritePacket(pkt av.Packet) (err error) {
 
 func (element *Muxer) Close() error {
 	element.mu.Lock()
+	if element.stop {
+		element.mu.Unlock()
+		return nil
+	}
 	element.stop = true
+	pc := element.pc
 	element.mu.Unlock()
-	if element.pc != nil {
-		err := element.pc.Close()
+	if pc != nil {
+		err := pc.Close()
 		if err != nil {
 			return err
 		}

@@ -260,7 +260,7 @@ vdk
 | `format/mkv` | stable | Matroska read and write: H.264, H.265, AAC, G.711 A-law/µ-law, PCM, Opus; files with Cues and duration, or a live stream to any `io.Writer`; `.webm` read only |
 | `format/dvrip` | stable | DVRIP (Xiongmai) cameras: `dvrip://` URLs, H.264/H.265 and G.711 A-law, `Client.Record` to Matroska |
 | `format/aac` | stable | raw ADTS AAC |
-| `format/rtspv2` | legacy | channel-based RTSP client used by older projects; replay and proxy modes |
+| `format/rtspv2` | legacy | channel-based RTSP client with replay and proxy modes. Use `client.CodecDataSnapshot()` at startup and after `SignalCodecUpdate`. Direct reads of `client.CodecData` can race with later updates. Treat codec values and their byte slices as read-only. |
 | `format/webrtcv3` | legacy | pion v3 muxer; depends on `pion/dtls/v2`, which has unfixed advisories. Move to `webrtcv4` |
 | `format/webrtc` | legacy | first WebRTC muxer |
 | `format/mp4f`, `format/mp4m`, `format/mse`, `format/nvr`, `format/raw` | special-purpose | fMP4 writers used by RTSPtoWeb, MSE over HTTP, NVR storage, raw dumps; `mp4f` writes G.711 only after `SetG711(true)` |

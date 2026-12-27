@@ -62,3 +62,12 @@ func TestParseShortMediaLine(t *testing.T) {
 		Parse("v=0\r\n" + line + "\r\na=rtpmap:96 H264/90000\r\n")
 	}
 }
+
+func TestSessionControl(t *testing.T) {
+	for _, section := range []string{"m=application 0 RTP/AVP 96", "m=invalid", "m=audio 0 RTP/AVP bad"} {
+		sess, media, control := ParseWithControl("u=info\na=control: all \n" + section + "\na=control:ignored\nm=audio 0 RTP/AVP 8\na=control:track")
+		if sess.Uri != "info" || control != "all" || len(media) != 1 || media[0].Control != "track" {
+			t.Errorf("%s: %+v %q %+v", section, sess, control, media)
+		}
+	}
+}

@@ -79,18 +79,22 @@ func (self *WaitKeyFrame) ModifyPacket(pkt *av.Packet, streams []av.CodecData, v
 	return
 }
 
-// Fix incorrect packet timestamps.
+// FixTime adjusts packet timestamps on one shared timeline across tracks.
+// Zero is a valid timestamp both before and after adjustment.
 type FixTime struct {
 	zerobase      time.Duration
 	incrbase      time.Duration
 	lasttime      time.Duration
-	StartFromZero bool // make timestamp start from zero
-	MakeIncrement bool // force timestamp increment
+	hasZeroBase   bool
+	hasLastTime   bool
+	StartFromZero bool // subtract the first timestamp
+	MakeIncrement bool // flatten backward steps and jumps greater than 500 ms
 }
 
 func (self *FixTime) ModifyPacket(pkt *av.Packet, streams []av.CodecData, videoidx int, audioidx int) (drop bool, err error) {
 	if self.StartFromZero {
-		if self.zerobase == 0 {
+		if !self.hasZeroBase {
+			self.hasZeroBase = true
 			self.zerobase = pkt.Time
 		}
 		pkt.Time -= self.zerobase
@@ -98,14 +102,12 @@ func (self *FixTime) ModifyPacket(pkt *av.Packet, streams []av.CodecData, videoi
 
 	if self.MakeIncrement {
 		pkt.Time -= self.incrbase
-		if self.lasttime == 0 {
-			self.lasttime = pkt.Time
-		}
-		if pkt.Time < self.lasttime || pkt.Time > self.lasttime+time.Millisecond*500 {
+		if self.hasLastTime && (pkt.Time < self.lasttime || pkt.Time > self.lasttime+time.Millisecond*500) {
 			self.incrbase += pkt.Time - self.lasttime
 			pkt.Time = self.lasttime
 		}
 		self.lasttime = pkt.Time
+		self.hasLastTime = true
 	}
 
 	return
