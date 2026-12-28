@@ -11,7 +11,7 @@ require (
 	github.com/pion/rtp v1.10.6
 	github.com/pion/sdp/v3 v3.0.20
 	github.com/pion/webrtc/v3 v3.3.6
-	github.com/pion/webrtc/v4 v4.2.31
+	github.com/pion/webrtc/v4 v4.2.32
 	github.com/shirou/gopsutil/v3 v3.24.5
 )
 
@@ -27,7 +27,7 @@ require (
 	github.com/pion/mdns v0.0.12 // indirect
 	github.com/pion/mdns/v2 v2.2.2 // indirect
 	github.com/pion/randutil v0.1.0 // indirect
-	github.com/pion/sctp v1.12.3 // indirect
+	github.com/pion/sctp v1.12.4 // indirect
 	github.com/pion/srtp/v2 v2.0.20 // indirect
 	github.com/pion/srtp/v3 v3.1.3 // indirect
 	github.com/pion/stun v0.6.1 // indirect
