@@ -6,7 +6,7 @@ require (
 	github.com/datarhei/gosrt v0.14.0
 	github.com/gobwas/ws v1.6.1
 	github.com/google/uuid v1.6.0
-	github.com/pion/interceptor v0.1.53
+	github.com/pion/interceptor v0.1.54
 	github.com/pion/rtcp v1.2.21
 	github.com/pion/rtp v1.10.6
 	github.com/pion/sdp/v3 v3.0.20
