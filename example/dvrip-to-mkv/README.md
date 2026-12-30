@@ -9,7 +9,7 @@ Files are named after the time they start: cam-2026-12-06T10-00-00.000.mkv.
 From the repository root:
 
 ```sh
-go run ./example/dvrip-to-mkv -d 1m dvrip://admin:password@192.168.1.10/Main
+go run ./example/dvrip-to-mkv -d 1m dvrip://127.0.0.1:34567/Main
 ```
 
 ## Flags
@@ -29,7 +29,7 @@ usage: dvrip-to-mkv [-d 0] [-dir .] [-prefix cam] [-noaudio] dvrip://user:pass@h
 ## Example
 
 ```sh
-go run ./example/dvrip-to-mkv -d 1m dvrip://admin:password@192.168.1.10/Main
+go run ./example/dvrip-to-mkv -d 1m dvrip://127.0.0.1:34567/Main
 ```
 
 Output:

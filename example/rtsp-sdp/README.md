@@ -7,7 +7,7 @@
 From the repository root:
 
 ```sh
-go run ./example/rtsp-sdp rtsp://user:pass@192.168.1.10/stream
+go run ./example/rtsp-sdp rtsp://127.0.0.1:8554/cam
 ```
 
 ## Flags

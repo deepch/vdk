@@ -7,7 +7,7 @@ from the repository root:
 
 ```sh
 go run ./example/file-info clip.mp4
-go run ./example/rtsp-to-webrtc -listen :8080 rtsp://user:pass@192.168.1.10/stream
+go run ./example/rtsp-to-webrtc -listen :8080 rtsp://127.0.0.1:8554/cam
 ```
 
 Inputs are opened with [av/avutil](../av/avutil), so wherever an example reads

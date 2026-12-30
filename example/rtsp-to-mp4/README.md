@@ -7,7 +7,7 @@
 From the repository root:
 
 ```sh
-go run ./example/rtsp-to-mp4 -d 30s -o clip.mp4 rtsp://user:pass@192.168.1.10/stream
+go run ./example/rtsp-to-mp4 -d 30s -o clip.mp4 rtsp://127.0.0.1:8554/cam
 ```
 
 ## Flags
@@ -23,7 +23,7 @@ usage: rtsp-to-mp4 [-d 10s] [-o out.mp4] rtsp://...
 ## Example
 
 ```sh
-go run ./example/rtsp-to-mp4 -d 30s -o clip.mp4 rtsp://192.168.1.10/stream
+go run ./example/rtsp-to-mp4 -d 30s -o clip.mp4 rtsp://127.0.0.1:8554/cam
 ```
 
 Output:

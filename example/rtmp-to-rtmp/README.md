@@ -8,7 +8,7 @@ From the repository root:
 
 ```sh
 go run ./example/rtmp-to-rtmp rtmp://localhost/live/in \
-    rtmp://a.rtmp.youtube.com/live2/KEY1 rtmp://live.twitch.tv/app/KEY2
+    rtmp://127.0.0.1:1935/live/cam1 rtmp://live.twitch.tv/app/KEY2
 ```
 
 ## Flags

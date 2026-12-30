@@ -9,7 +9,7 @@ Then open http://localhost:8080 and click the video to unmute.
 From the repository root:
 
 ```sh
-go run ./example/dvrip-to-webrtc -listen :8080 dvrip://admin:password@192.168.1.10/Main
+go run ./example/dvrip-to-webrtc -listen :8080 dvrip://127.0.0.1:34567/Main
 ```
 
 ## Flags
@@ -23,7 +23,7 @@ usage: dvrip-to-webrtc [-listen :8080] dvrip://user:pass@host/Main
 ## Example
 
 ```sh
-go run ./example/dvrip-to-webrtc -listen :8080 dvrip://admin:password@192.168.1.10/Main
+go run ./example/dvrip-to-webrtc -listen :8080 dvrip://127.0.0.1:34567/Main
 ```
 
 Output:

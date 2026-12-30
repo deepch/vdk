@@ -9,7 +9,7 @@ The path selects the stream: /live.mkv is the URL's stream, /extra.mkv the sub s
 From the repository root:
 
 ```sh
-go run ./example/dvrip-to-http -listen :8080 dvrip://admin:password@192.168.1.10/Main
+go run ./example/dvrip-to-http -listen :8080 dvrip://127.0.0.1:34567/Main
 ffplay http://localhost:8080/live.mkv
 ffmpeg -i http://localhost:8080/live.mkv -t 60 -c copy clip.mkv
 ```
@@ -25,7 +25,7 @@ usage: dvrip-to-http [-listen :8080] dvrip://user:pass@host/Main
 ## Example
 
 ```sh
-go run ./example/dvrip-to-http -listen :8080 dvrip://admin:password@192.168.1.10/Main
+go run ./example/dvrip-to-http -listen :8080 dvrip://127.0.0.1:34567/Main
 ```
 
 Output:

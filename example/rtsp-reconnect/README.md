@@ -9,7 +9,7 @@ av/relay packages the same logic for many cameras; this is the single-camera ver
 From the repository root:
 
 ```sh
-go run ./example/rtsp-reconnect -stall 5s rtsp://192.168.1.10/stream
+go run ./example/rtsp-reconnect -stall 5s rtsp://127.0.0.1:8554/cam
 ```
 
 ## Flags
@@ -27,7 +27,7 @@ usage: rtsp-reconnect [-stall 10s] [-backoff 1s] [-maxbackoff 30s] rtsp://...
 ## Example
 
 ```sh
-go run ./example/rtsp-reconnect -stall 5s rtsp://192.168.1.10/stream
+go run ./example/rtsp-reconnect -stall 5s rtsp://127.0.0.1:8554/cam
 ```
 
 Output:

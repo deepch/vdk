@@ -9,7 +9,7 @@ The URL is dvrip://user:password@host[:port]/stream[?channel=N]; the stream is M
 From the repository root:
 
 ```sh
-go run ./example/dvrip-info dvrip://admin:password@192.168.1.10:34567/Main
+go run ./example/dvrip-info dvrip://127.0.0.1:34567/Main
 ```
 
 ## Flags
@@ -27,7 +27,7 @@ usage: dvrip-info [-n packets] [-noaudio] [-synctime] dvrip://user:pass@host/Mai
 ## Example
 
 ```sh
-go run ./example/dvrip-info dvrip://admin:@192.168.1.10/Main
+go run ./example/dvrip-info dvrip://127.0.0.1:34567/Main
 ```
 
 Output:

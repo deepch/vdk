@@ -7,7 +7,7 @@
 From the repository root:
 
 ```sh
-go run ./example/rtsp-to-rtmp rtsp://192.168.1.10/stream rtmp://a.rtmp.youtube.com/live2/KEY
+go run ./example/rtsp-to-rtmp rtsp://127.0.0.1:8554/cam rtmp://127.0.0.1:1935/live/cam
 ```
 
 ## Flags
@@ -21,7 +21,7 @@ usage: rtsp-to-rtmp [-g711] rtsp://camera rtmp://server/app/stream
 ## Example
 
 ```sh
-go run ./example/rtsp-to-rtmp rtsp://192.168.1.10/stream rtmp://localhost/live/cam
+go run ./example/rtsp-to-rtmp rtsp://127.0.0.1:8554/cam rtmp://localhost/live/cam
 ```
 
 Output:

@@ -9,7 +9,7 @@ One RTSP session feeds a pubsub queue that keeps the newest GOP, so every viewer
 From the repository root:
 
 ```sh
-go run ./example/rtsp-to-http-flv -listen :8080 rtsp://192.168.1.10/stream
+go run ./example/rtsp-to-http-flv -listen :8080 rtsp://127.0.0.1:8554/cam
 ffplay http://localhost:8080/live.flv      # or open http://localhost:8080
 ```
 
@@ -26,7 +26,7 @@ usage: rtsp-to-http-flv [-listen :8080] [-g711] rtsp://...
 ## Example
 
 ```sh
-go run ./example/rtsp-to-http-flv -listen :8080 rtsp://192.168.1.10/stream
+go run ./example/rtsp-to-http-flv -listen :8080 rtsp://127.0.0.1:8554/cam
 ```
 
 Output:
