@@ -12,7 +12,7 @@ From the repository root:
 go run ./example/file-remux clip.ts clip.mp4
 go run ./example/file-remux camera.mkv camera.flv
 go run ./example/file-remux -vn clip.mp4 sound.aac
-go run ./example/file-remux rtsp://192.168.1.10/stream live.ts   # Ctrl+C to stop
+go run ./example/file-remux rtsp://127.0.0.1:8554/cam live.ts   # Ctrl+C to stop
 ```
 
 ## Flags

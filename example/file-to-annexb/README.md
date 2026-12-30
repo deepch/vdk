@@ -8,7 +8,7 @@ From the repository root:
 
 ```sh
 go run ./example/file-to-annexb clip.mp4 clip.h264
-go run ./example/file-to-annexb -n 250 rtsp://192.168.1.10/stream cam.h265
+go run ./example/file-to-annexb -n 250 rtsp://127.0.0.1:8554/cam cam.h265
 ```
 
 ## Flags

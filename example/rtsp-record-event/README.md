@@ -9,7 +9,7 @@ A trigger during a clip extends it instead of starting another one. Clips start 
 From the repository root:
 
 ```sh
-go run ./example/rtsp-record-event -pre 5s -post 10s rtsp://192.168.1.10/stream
+go run ./example/rtsp-record-event -pre 5s -post 10s rtsp://127.0.0.1:8554/cam
 curl -X POST localhost:8080/trigger          # returns the clip name
 curl -X POST 'localhost:8080/trigger?wait=1' # returns when it is written
 ```
@@ -31,7 +31,7 @@ usage: rtsp-record-event [-listen :8080] [-dir events] [-pre 5s] [-post 10s] rts
 ## Example
 
 ```sh
-go run ./example/rtsp-record-event -pre 2s -post 2s rtsp://192.168.1.10/stream
+go run ./example/rtsp-record-event -pre 2s -post 2s rtsp://127.0.0.1:8554/cam
 ```
 
 Output:

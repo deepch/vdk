@@ -9,8 +9,8 @@ A file gets Cues (seek index) and a duration when the recording ends after -d, o
 From the repository root:
 
 ```sh
-go run ./example/rtsp-to-mkv -o cam.mkv rtsp://user:pass@192.168.1.10/stream
-go run ./example/rtsp-to-mkv -o - rtsp://192.168.1.10/stream | ffplay -
+go run ./example/rtsp-to-mkv -o cam.mkv rtsp://127.0.0.1:8554/cam
+go run ./example/rtsp-to-mkv -o - rtsp://127.0.0.1:8554/cam | ffplay -
 ```
 
 ## Flags
@@ -28,7 +28,7 @@ usage: rtsp-to-mkv [-d 0] [-o out.mkv|-] [-noaudio] rtsp://...
 ## Example
 
 ```sh
-go run ./example/rtsp-to-mkv -d 1m -o cam.mkv rtsp://192.168.1.10/stream
+go run ./example/rtsp-to-mkv -d 1m -o cam.mkv rtsp://127.0.0.1:8554/cam
 ```
 
 Output:

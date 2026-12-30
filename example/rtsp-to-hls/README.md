@@ -9,8 +9,8 @@ Open http://localhost:8080 or play http://localhost:8080/hls/index.m3u8. format/
 From the repository root:
 
 ```sh
-go run ./example/rtsp-to-hls -listen :8080 rtsp://192.168.1.10/stream
-go run ./example/rtsp-to-hls -part 200ms rtsp://192.168.1.10/stream
+go run ./example/rtsp-to-hls -listen :8080 rtsp://127.0.0.1:8554/cam
+go run ./example/rtsp-to-hls -part 200ms rtsp://127.0.0.1:8554/cam
 ```
 
 ## Flags
@@ -28,7 +28,7 @@ usage: rtsp-to-hls [-listen :8080] [-segment 2s] [-part 0] rtsp://...
 ## Example
 
 ```sh
-go run ./example/rtsp-to-hls -listen :8080 -part 200ms rtsp://192.168.1.10/stream
+go run ./example/rtsp-to-hls -listen :8080 -part 200ms rtsp://127.0.0.1:8554/cam
 ```
 
 Output:

@@ -9,7 +9,7 @@ Then open http://localhost:8080. RTSPtoWebRTC is the full version of this progra
 From the repository root:
 
 ```sh
-go run ./example/rtsp-to-webrtc -listen :8080 rtsp://user:pass@192.168.1.10/stream
+go run ./example/rtsp-to-webrtc -listen :8080 rtsp://127.0.0.1:8554/cam
 ```
 
 ## Flags
@@ -25,7 +25,7 @@ usage: rtsp-to-webrtc [-listen :8080] [-stun url] rtsp://...
 ## Example
 
 ```sh
-go run ./example/rtsp-to-webrtc -listen :8080 rtsp://192.168.1.10/stream
+go run ./example/rtsp-to-webrtc -listen :8080 rtsp://127.0.0.1:8554/cam
 ```
 
 Output:

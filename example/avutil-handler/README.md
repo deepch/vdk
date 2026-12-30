@@ -13,7 +13,7 @@ From the repository root:
 
 ```sh
 go run ./example/avutil-handler clip.mp4 clip.h264
-go run ./example/avutil-handler rtsp://192.168.1.10/stream null:
+go run ./example/avutil-handler rtsp://127.0.0.1:8554/cam null:
 ```
 
 ## Flags

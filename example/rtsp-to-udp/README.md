@@ -7,7 +7,7 @@
 From the repository root:
 
 ```sh
-go run ./example/rtsp-to-udp -to 239.0.0.1:1234 rtsp://192.168.1.10/stream
+go run ./example/rtsp-to-udp -to 239.0.0.1:1234 rtsp://127.0.0.1:8554/cam
 ffplay udp://@239.0.0.1:1234
 ```
 
@@ -22,7 +22,7 @@ usage: rtsp-to-udp [-to host:port] rtsp://...
 ## Example
 
 ```sh
-go run ./example/rtsp-to-udp -to 239.0.0.1:1234 rtsp://192.168.1.10/stream
+go run ./example/rtsp-to-udp -to 239.0.0.1:1234 rtsp://127.0.0.1:8554/cam
 ```
 
 Output:

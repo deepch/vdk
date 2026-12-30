@@ -1,5 +1,11 @@
 # vdk — Video Development Kit
 
+**English** · [Русский](README.ru.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md) · [Português (Brasil)](README.pt-BR.md) · [Deutsch](README.de.md) · [Français](README.fr.md)
+
+[![Go 1.26.0](https://img.shields.io/badge/Go-1.26.0-007d9c)](go.mod)
+[![Go Reference](https://pkg.go.dev/badge/github.com/deepch/vdk.svg)](https://pkg.go.dev/github.com/deepch/vdk)
+[v0.0.36](https://github.com/deepch/vdk/releases/tag/v0.0.36) · [MIT](LICENSE)
+
 vdk (Video Development Kit) is a Go library of pure-Go building blocks for
 video streaming servers: RTSP, RTMP, SRT and DVRIP clients, MP4, fMP4, MPEG-TS,
 FLV and Matroska (MKV) containers, a WebRTC muxer, H.264,
@@ -12,10 +18,21 @@ vdk powers [RTSPtoWebRTC](https://github.com/deepch/RTSPtoWebRTC),
 [projects built on it](#projects-built-on-vdk).
 
 ```bash
-go get github.com/deepch/vdk@latest
+go get github.com/deepch/vdk@v0.0.36
 ```
 
-Go 1.25 or newer.
+Go 1.26.0 or newer.
+
+## Local check
+
+From the repository root, decode an AAC configuration and run the local examples' tests. Expect AAC LC, 48 kHz, stereo. No camera or media file is required.
+
+```sh
+go run ./example/aac-config -config 1190
+go test ./example/aac-config ./example/rtsp-info
+```
+
+If `rtsp-info` cannot connect, check the listener and path first. Use `-n 250` to set the packet count, `-timeout 10s` for reads and `-udp` to request RTP over UDP. The Go library starts no server on installation. For a Docker deployment, see [RTSPtoWeb](https://github.com/deepch/RTSPtoWeb).
 
 ## Contents
 
@@ -76,7 +93,7 @@ flowchart TB
 
 ## Examples
 
-The programs in [`example/`](example) run as is against any camera.
+The programs in [`example/`](example) use local sources. The RTSP example expects a server publishing `/cam` at 127.0.0.1:8554. Run file writers in an empty directory or select unused output paths.
 
 | Example | What it shows |
 |---|---|
@@ -94,7 +111,7 @@ go run ./example/rtsp-info rtsp://127.0.0.1:8554/cam
 ### Read an RTSP camera
 
 ```go
-c, err := rtsp.DialTimeout("rtsp://user:pass@192.168.1.10/stream", 5*time.Second)
+c, err := rtsp.DialTimeout("rtsp://127.0.0.1:8554/cam", 5*time.Second)
 if err != nil {
 	return err
 }
@@ -116,15 +133,15 @@ for {
 
 The client asks for RTP over the RTSP connection and switches to RTP over
 UDP by itself when the server answers `461 Unsupported Transport`. For
-`rtsps://`, `DialTLSTimeout` takes a `*tls.Config` (for example
-`InsecureSkipVerify` for a self-signed camera).
+`rtsps://`, `DialTLSTimeout` takes a `*tls.Config` (set
+`RootCAs` to trust a private certificate authority).
 
 ### Copy anything to anything
 
 ```go
 format.RegisterAll() // mp4, ts, flv, rtmp, rtsp, aac, mkv, webm, dvrip, srt handlers
 
-src, _ := avutil.Open("rtsp://192.168.1.10/stream")
+src, _ := avutil.Open("rtsp://127.0.0.1:8554/cam")
 dst, _ := avutil.Create("out.ts")
 avutil.CopyFile(dst, src) // WriteHeader, packets until EOF, WriteTrailer
 ```
@@ -162,7 +179,7 @@ errors, never panics, on a damaged file. A DVRIP camera records the same
 way in one call:
 
 ```go
-c, err := dvrip.DialTimeout("dvrip://admin:pass@192.168.1.20/Main", 5*time.Second)
+c, err := dvrip.DialTimeout("dvrip://127.0.0.1:34567/Main", 5*time.Second)
 if err != nil {
 	return err
 }
@@ -206,6 +223,8 @@ The complete program with its HTML page is
 [`example/rtsp-to-webrtc`](example/rtsp-to-webrtc/main.go).
 
 ## Packages
+
+These status labels describe the packages on `master`. Compare the [v0.0.36 source](https://github.com/deepch/vdk/tree/v0.0.36) before relying on a newer API.
 
 ```
 vdk
@@ -289,8 +308,7 @@ path`. See [cgo/ffmpeg](cgo/ffmpeg) for details.
 
 ## Projects built on vdk
 
-Ready-to-run servers by the same author, each a working example of vdk in
-production.
+These projects show how to build a streaming server with vdk.
 
 | Project | What it does |
 |---|---|

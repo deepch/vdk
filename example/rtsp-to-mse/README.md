@@ -9,7 +9,7 @@ Then open http://localhost:8080 (the stream is at ws://localhost:8080/ws).
 From the repository root:
 
 ```sh
-go run ./example/rtsp-to-mse -listen :8080 rtsp://192.168.1.10/stream
+go run ./example/rtsp-to-mse -listen :8080 rtsp://127.0.0.1:8554/cam
 ```
 
 ## Flags
@@ -23,7 +23,7 @@ usage: rtsp-to-mse [-listen :8080] rtsp://...
 ## Example
 
 ```sh
-go run ./example/rtsp-to-mse -listen :8080 rtsp://192.168.1.10/stream
+go run ./example/rtsp-to-mse -listen :8080 rtsp://127.0.0.1:8554/cam
 ```
 
 Output:

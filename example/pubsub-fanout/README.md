@@ -13,7 +13,7 @@ The source is any avutil URL or file; -re paces a file in real time.
 From the repository root:
 
 ```sh
-go run ./example/pubsub-fanout -d 10s -o copy.mkv rtsp://192.168.1.10/stream
+go run ./example/pubsub-fanout -d 10s -o copy.mkv rtsp://127.0.0.1:8554/cam
 ```
 
 ## Flags

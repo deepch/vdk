@@ -7,7 +7,7 @@
 From the repository root:
 
 ```sh
-go run ./example/rtsp-snapshot -o snap.jpg rtsp://192.168.1.10/stream
+go run ./example/rtsp-snapshot -o snap.jpg rtsp://127.0.0.1:8554/cam
 go run ./example/rtsp-snapshot -o snap.jpg -width 320 rtsp://...  # thumbnail
 ```
 
@@ -26,7 +26,7 @@ usage: rtsp-snapshot [-o snapshot.jpg] [-width 0] rtsp://...
 ## Example
 
 ```sh
-go run ./example/rtsp-snapshot -o snap.jpg rtsp://192.168.1.10/stream
+go run ./example/rtsp-snapshot -o snap.jpg rtsp://127.0.0.1:8554/cam
 ```
 
 Output:

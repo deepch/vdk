@@ -9,7 +9,7 @@ Stop with Ctrl+C or -frames; the file is finished either way.
 From the repository root:
 
 ```sh
-go run ./example/rtsp-timelapse -every 1m -fps 24 -o day.mkv rtsp://192.168.1.10/stream
+go run ./example/rtsp-timelapse -every 1m -fps 24 -o day.mkv rtsp://127.0.0.1:8554/cam
 ```
 
 ## Flags
@@ -29,7 +29,7 @@ usage: rtsp-timelapse [-every 10s] [-fps 25] [-frames 0] [-o timelapse.mkv] rtsp
 ## Example
 
 ```sh
-go run ./example/rtsp-timelapse -every 1s -frames 3 -o tl.mkv rtsp://192.168.1.10/stream
+go run ./example/rtsp-timelapse -every 1s -frames 3 -o tl.mkv rtsp://127.0.0.1:8554/cam
 ```
 
 Output:

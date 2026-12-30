@@ -9,7 +9,7 @@
 From the repository root:
 
 ```sh
-go run ./example/rtsp-record-segments -dir rec -segment 10m -keep 144 rtsp://192.168.1.10/stream
+go run ./example/rtsp-record-segments -dir rec -segment 10m -keep 144 rtsp://127.0.0.1:8554/cam
 ```
 
 ## Flags
@@ -29,7 +29,7 @@ usage: rtsp-record-segments [-dir recordings] [-format mkv] [-segment 10m] [-kee
 ## Example
 
 ```sh
-go run ./example/rtsp-record-segments -dir rec -segment 2s -keep 2 rtsp://192.168.1.10/stream
+go run ./example/rtsp-record-segments -dir rec -segment 2s -keep 2 rtsp://127.0.0.1:8554/cam
 ```
 
 Output:

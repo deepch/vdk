@@ -26,7 +26,7 @@ usage: rtsp-record-schedule [-window 08:00-18:00] [-days mon-fri] [-dir recordin
 ## Example
 
 ```sh
-go run ./example/rtsp-record-schedule -window 03:00-04:00 rtsp://192.168.1.10/stream
+go run ./example/rtsp-record-schedule -window 03:00-04:00 rtsp://127.0.0.1:8554/cam
 ```
 
 Output:
